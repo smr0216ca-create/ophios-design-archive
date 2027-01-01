@@ -384,11 +384,11 @@ def test_local_http_provider_end_to_end_without_vendor_sdk(tmp_path):
     try:
         url = "http://127.0.0.1:%d/" % server.server_port
         script = (
-            "import sys,json,urllib.request\\n"
-            "r=json.loads(sys.stdin.buffer.read())\\n"
+            "import sys,json,urllib.request\n"
+            "r=json.loads(sys.stdin.buffer.read())\n"
             "q=urllib.request.Request(" + repr(url) + ","
-            "data=json.dumps(r).encode(),headers={'Content-Type':'application/json'},method='POST')\\n"
-            "with urllib.request.urlopen(q) as x: print(x.read().decode())\\n"
+            "data=json.dumps(r).encode(),headers={'Content-Type':'application/json'},method='POST')\n"
+            "with urllib.request.urlopen(q) as x: print(x.read().decode())\n"
         )
         ledger = BudgetLedger(str(tmp_path / "e2e-budget.db"), daily_limit=500)
         caller = BudgetedModelCaller(
@@ -435,7 +435,7 @@ def test_real_http_request_blocked_forever_is_killed_by_parent_timeout():
     thread.start()
     url = "http://127.0.0.1:%d/" % server.server_port
     script = (
-        "import urllib.request\\n"
+        "import urllib.request\n"
         "urllib.request.urlopen(" + repr(url) + ")"
     )
     started = time.monotonic()

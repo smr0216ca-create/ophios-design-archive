@@ -1,0 +1,197 @@
+# -*- coding: utf-8 -*-
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+PHASE2 = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PHASE2))
+
+from emotion_budget import BudgetError, BudgetLedger
+from emotion_runtime import (
+    BudgetedModelCaller, BoundedTaskQueue, ChildTimeout, ModelCallError,
+    run_child, should_ingest,
+)
+
+
+def test_budget_reserve_is_atomic_under_concurrency(tmp_path):
+    path = str(tmp_path / "budget.db")
+    ledgers = [BudgetLedger(path, daily_limit=100) for _ in range(8)]
+    accepted = []
+    lock = threading.Lock()
+
+    def reserve(i):
+        try:
+            result = ledgers[i].reserve("2027-01-02", 30)
+            with lock:
+                accepted.append(result)
+        except BudgetError:
+            pass
+
+    threads = [threading.Thread(target=reserve, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(accepted) == 3
+    assert ledgers[0].used_tokens("2027-01-02") == 90
+
+
+def test_budget_settlement_is_idempotent_and_cross_day(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "budget.db"), daily_limit=100)
+    reservation = ledger.reserve("2027-01-02", 80)
+    assert ledger.used_tokens("2027-01-02") == 80
+    assert ledger.settle(reservation.request_id, 25) is True
+    assert ledger.settle(reservation.request_id, 25) is False
+    assert ledger.used_tokens("2027-01-02") == 25
+    assert ledger.used_tokens("2027-01-03") == 0
+    # Late settlement remains attached to the original request day.
+    next_day = ledger.reserve("2027-01-03", 70)
+    assert ledger.used_tokens("2027-01-03") == 70
+    assert ledger.mark_unknown(next_day.request_id) is True
+    assert ledger.used_tokens("2027-01-03") == 70
+
+
+def test_unknown_keeps_full_reservation_and_overrun_blocks_day(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "budget.db"), daily_limit=100)
+    unknown = ledger.reserve("2027-01-02", 40)
+    assert ledger.mark_unknown(unknown.request_id)
+    assert ledger.used_tokens("2027-01-02") == 40
+    overrun = ledger.reserve("2027-01-03", 20)
+    assert ledger.settle(overrun.request_id, 21)
+    assert ledger.is_blocked("2027-01-03")
+    with pytest.raises(BudgetError):
+        ledger.reserve("2027-01-03", 1)
+
+
+def test_strict_source_allowlist_and_filters():
+    base = dict(is_call=False, is_test=False, test_on="0", top_level=True,
+                success_path=True, message_id=7)
+    assert should_ingest(raw_source="web", **base)
+    assert should_ingest(raw_source="qq", **base)
+    for source in (None, "", "WEB", " web", "web ", "sky", 1, {}):
+        assert not should_ingest(raw_source=source, **base)
+    assert not should_ingest(raw_source="web", **{**base, "is_call": True})
+    assert not should_ingest(raw_source="web", **{**base, "test_on": "1"})
+    assert not should_ingest(raw_source="web", **{**base, "message_id": 0})
+
+
+def test_queue_is_bounded_and_pending_deduplicates():
+    tasks = BoundedTaskQueue(maxsize=1)
+    first = {"msg_key": "msg_1"}
+    assert tasks.put_nowait(first)
+    assert not tasks.put_nowait({"msg_key": "msg_1"})
+    assert not tasks.put_nowait({"msg_key": "msg_2"})
+    assert tasks.dropped_full == 1
+    taken = tasks.get()
+    tasks.complete(taken)
+    assert tasks.put_nowait({"msg_key": "msg_1"})
+
+
+def test_budgeted_wrapper_precharges_before_runner_and_settles_before_return(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "budget.db"), daily_limit=1000)
+    events = []
+
+    def request_builder(inputs):
+        events.append(("build", inputs))
+        return {"messages": [{"role": "user", "content": str(inputs)}]}
+
+    def counter(request):
+        return 100
+
+    def runner(command, request, **kwargs):
+        assert ledger.used_tokens("2027-01-02") == 210
+        events.append(("runner", request))
+        return {"ok": True, "actions": [],
+                "usage": {"complete": True, "input_tokens": 20, "output_tokens": 5}}
+
+    caller = BudgetedModelCaller(
+        ledger=ledger, day_key="2027-01-02", request_builder=request_builder,
+        token_counter=counter, child_command=["unused"], max_output_tokens=100,
+        protocol_overhead_tokens=10, runner=runner)
+    actual_inputs = {"emotions": [], "tombstones": []}
+    assert caller(actual_inputs) == []
+    assert events[0] == ("build", actual_inputs)
+    assert events[1][0] == "runner"
+    assert ledger.used_tokens("2027-01-02") == 25
+
+
+def test_budget_failure_never_starts_runner(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "budget.db"), daily_limit=10)
+    started = []
+    caller = BudgetedModelCaller(
+        ledger=ledger, day_key="2027-01-02", request_builder=lambda x: {"x": x},
+        token_counter=lambda x: 100, child_command=["unused"],
+        max_output_tokens=100, protocol_overhead_tokens=10,
+        runner=lambda *a, **k: started.append(True))
+    with pytest.raises(BudgetError):
+        caller({"emotions": [], "tombstones": []})
+    assert started == []
+
+
+def test_child_reads_and_returns_protocol_json():
+    script = (
+        "import sys,json; sys.stdin.read(); "
+        "print(json.dumps({'ok':True,'actions':[],'usage':"
+        "{'complete':True,'input_tokens':1,'output_tokens':1}}))"
+    )
+    result = run_child([sys.executable, "-c", script], {"x": 1}, timeout=2)
+    assert result["ok"] is True
+    assert result["usage"]["output_tokens"] == 1
+
+
+def test_child_timeout_is_enforced():
+    with pytest.raises(ChildTimeout):
+        run_child([sys.executable, "-c", "import time; time.sleep(5)"],
+                  {"x": 1}, timeout=0.1)
+
+
+def test_real_phase2_sqlite_entry_receives_real_inputs_and_closes(tmp_path):
+    import emotion_store
+
+    db_path = str(tmp_path / "emotion.db")
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE state(k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    con.execute("INSERT INTO state(k,v) VALUES('emotions','[]')")
+    con.execute("INSERT INTO state(k,v) VALUES('emotion_tombstones','[]')")
+    con.execute("INSERT INTO state(k,v) VALUES('emotion_seq','0')")
+    con.commit()
+    con.close()
+
+    ledger = BudgetLedger(str(tmp_path / "budget.db"), daily_limit=1000)
+    seen = []
+    runner_events = []
+
+    def request_builder(inputs):
+        seen.append(inputs)
+        return {"messages": [{"role": "system", "content": "test"},
+                             {"role": "user", "content": json.dumps(inputs)}]}
+
+    def runner(command, request, **kwargs):
+        runner_events.append(ledger.used_tokens("2027-01-02"))
+        return {"ok": True, "actions": [],
+                "usage": {"complete": True, "input_tokens": 12, "output_tokens": 3}}
+
+    def caller_factory():
+        return BudgetedModelCaller(
+            ledger=ledger, day_key="2027-01-02", request_builder=request_builder,
+            token_counter=lambda req: 100, child_command=["unused"],
+            max_output_tokens=100, protocol_overhead_tokens=10, runner=runner)
+
+    caller = caller_factory()
+    result = emotion_store.update_emotions_sqlite(db_path, "msg_123", caller)
+    assert seen == [{"emotions": [], "tombstones": []}]
+    assert runner_events == [210]
+    assert ledger.used_tokens("2027-01-02") == 15
+    assert isinstance(result, dict) and "status" in result
+    # A second connection can immediately acquire a write transaction after return.
+    verify = sqlite3.connect(db_path, isolation_level=None)
+    verify.execute("BEGIN IMMEDIATE")
+    verify.execute("ROLLBACK")
+    verify.close()

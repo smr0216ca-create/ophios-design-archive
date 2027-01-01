@@ -1,0 +1,80 @@
+Ophios（玄逸）Phase 2 聊天入口隔离接入 · 第四轮隔离验证报告
+日期：2027-01-02
+性质：隔离环境验证报告；不构成生产接入或真实供应商验证
+
+一、执行对象与边界
+- 实施分支：impl/phase2-chat-integration-isolated-20270102
+- 本轮起点 commit：cb3dcac55ccb7a8d892a2689539ce21eaecf331e
+- 本轮代码/测试提交：8e1d2a56d728468d882a0a1891322c6bf52092e8
+- 最终提交 SHA：以包含本报告的提交后的分支 HEAD 为准（见交付回复）
+- main：b1fbaee68f6c0e21dee41a4741fee9977aec858a，未修改
+- 冻结基线：11270ca5176f5d253fe544ed3ae382dd97b94444，tag 未移动
+- 未修改 phase2/emotion.py、phase2/emotion_store.py 及冻结测试文件
+- 未读取或操作线上服务器/线上数据库
+- 未接入真实供应商，未启用生产模型，未部署或重启服务
+
+二、T74 隔离环境 60 秒真实阻塞实测（本轮重点）
+新增测试：phase2/tests/test_emotion_runtime.py
+  test_t074_isolated_real_requests_client_hard_timeout_60s
+
+测试方式：
+- 子进程使用真实 requests HTTP 客户端，向真实本地 socket HTTP 服务发起 GET；
+- 本地 HTTP 服务收到请求后进入永久等待（release.wait(120)），不返回响应；
+- 父进程调用 run_child(timeout=60.0)，使用默认 HARD_TIMEOUT_SEC=60 的隔离实现；
+- 通过事件确认子进程确实到达阻塞中的 HTTP handler；
+- 通过 capturing_popen 捕获子进程并断言：只启动 1 个、超时后被回收（poll 非空）、
+  returncode 非 0，证明父进程确实终止并回收了阻塞中的子进程；
+- 断言耗时 >= 59.5 秒且 < 75 秒，确认不是提前退出/普通错误造成的假阳性。
+
+执行结果：
+- 单独执行新增 3 项测试：3 passed, 31 deselected in 60.52s
+  - test_t074_isolated_real_requests_client_hard_timeout_60s PASSED
+  - test_budget_duplicate_settlement_across_processes_is_idempotent PASSED
+  - test_budget_operations_do_not_leak_file_descriptors PASSED
+- 完整测试：215 passed, 5 skipped, 0 failed in 63.41s
+
+边界说明（不得混淆）：
+- 冻结基线中的 test_emotion.py::test_t074_real_blocking_times_out 仍按冻结
+  阶段1规则保持 SKIPPED，未修改冻结测试文件。
+- 上述隔离版 T74 使用真实 requests 客户端和真实本地 HTTP 阻塞连接，完成 60 秒
+  硬超时、进程组终止与回收实测，结果 PASSED。
+- 这仍不等于真实供应商生产网络/生产入口的 T74 已完成；生产模型调用与生产接入
+  继续保持关闭，未宣称生产硬超时验证通过。
+
+三、新增资源回收与并发边界测试
+1) test_budget_duplicate_settlement_across_processes_is_idempotent
+   - 使用 spawn 子进程并发生成两个结算请求（同一 request_id）；
+   - 断言两个进程结果恰为一个 True、一个 False；
+   - 断言最终 used_tokens 仅为实际用量 20，不重复退款/重复扣减。
+2) test_budget_operations_do_not_leak_file_descriptors
+   - 连续执行 25 轮 reserve/settle/used_tokens；
+   - 通过 /proc/self/fd 比较操作前后文件描述符数量，断言无连接描述符泄漏。
+3) 既有子进程超时测试与新增 T74 测试均断言子进程被回收、退出码非 0；
+   BudgetLedger 所有读写路径使用 finally 关闭连接；SQLiteEmotionStore 的连接关闭
+   已有阶段2真实入口测试覆盖。
+
+四、完整测试结果
+执行环境：Linux，Python 3.12.11，pytest 9.2.0
+执行命令：cd phase2 && python -m pytest -q tests
+结果：215 passed, 5 skipped, 0 failed in 63.41s
+跳过项仍为既有环境边界：T62/T63/T64/T65 及冻结文件中的 T74（阶段1跳过标记）；
+隔离版 T74 已在本轮新增测试中实际执行通过。
+
+五、CI 链接
+- 本轮提交 8e1d2a56d728468d882a0a1891322c6bf52092e8 的 GitHub Actions：
+  Run ID：53189450594
+  状态：completed / success
+  链接：https://github.com/smr0216ca-create/ophios-design-archive/actions/runs/53189450594
+- 工作流：.github/workflows/phase2-isolated.yml
+- 说明：包含本报告的提交通常只改 reports 路径，可能不触发 paths 过滤的 CI；
+  代码/测试结果以上述代码提交运行为准。
+
+六、仍未解决/生产接入阻塞项
+- 真实供应商、模型、Tokenizer 与完整 usage 口径尚未接入与验证。
+- 50,000 Token/自然日生产硬上限仅由隔离账本与测试计数器验证，不等于供应商侧
+  生产硬上限已验证。
+- 每日预算重置时区仍待用户确认，未擅自采用 Asia/Shanghai。
+- 生产 server.py / QQ bridge.py 尚未只读核对与挂接；线上 DB、seq 初始化、
+  部署、重启、灰度均未授权、未执行。
+- 隔离 T74 仅覆盖本地真实 HTTP 客户端/连接；真实供应商网络环境下的生产 T74
+  仍未验证，不得表述为生产硬超时已通过。

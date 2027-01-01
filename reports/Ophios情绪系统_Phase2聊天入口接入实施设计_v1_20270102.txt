@@ -1,7 +1,10 @@
 Ophios（玄逸）情绪系统 Phase 2 · 聊天入口接入实施设计 v1
 日期：2027-01-02
+修订：r2（2027-01-02）——按审阅意见补齐真实 model_caller 预算边界、预算账本
+      原子幂等/跨日结算、子进程双管道上限与阶段2真实接口集成测试。
 性质：实施设计与测试规划（仅文档；不修改代码、不读线上服务器/数据库、不启用模型、不部署）
 设计分支基线 main commit：b1fbaee68f6c0e21dee41a4741fee9977aec858a
+修订前设计 commit：a4adf00b2a1ba4b858cf47432d3b516afa59eff8
 Phase 2 阶段2冻结基线：11270ca5176f5d253fe544ed3ae382dd97b94444
 冻结基线 tag：phase2-stage2-approved-20270102
 依据文档：
@@ -74,23 +77,29 @@ E. 每日 Token 预算
    - 原始 source 严格准入函数 should_ingest(...)。
    - msg_key 生成与格式校验（待源码核对后固定）。
    - 有界内存队列、pending/in-flight 去重表、worker 线程生命周期。
-   - 情绪任务执行：调用 update_emotions_sqlite（或等价 store 注入），错误隔离。
+   - 情绪任务执行：创建受控 model_caller wrapper 并调用冻结的
+     update_emotions_sqlite(db_path, msg_key, wrapper, lock=...)，不得直接绕过
+     阶段2流程；wrapper 的预扣/结算边界见第六节 6.4 与第九节 9.2。
    - 模型调用适配：在独立子进程中运行 emotion_model_worker，负责 Popen 计时、
-     进程组终止、回收与结果解析。
-   - 预算预扣/结算调用接口（委托 emotion_budget）。
-   - 脱敏指标与日志。
+     stdout/stderr 双管道并发读取与长度上限、进程组终止、回收与结果解析。
+   - 脱敏指标与日志；任何预算/模型/SQLite 异常都只回传状态，不影响主聊天。
 2. emotion_model_worker.py
-   - 子进程入口：只从 stdin 读取最小化 JSON 请求，调用供应商 HTTP API，
-     解析并输出受限 JSON（动作列表 + usage）到 stdout。
+   - 子进程入口：只从 stdin 读取受限大小的最小化 JSON 请求，调用供应商 HTTP API，
+     解析并向 stdout 输出受限大小的严格 JSON（动作列表 + usage）。
+   - stdout 与 stderr 分开：stdout 仅协议 JSON；stderr 只能输出不含敏感信息的
+     受限错误类别/状态码，由父进程按白名单归类，绝不原样写入日志。
    - 不连接任何 DB、不读写文件、不运行工具、不读取环境凭据以外的系统资料；
      凭据仅通过受控环境/子进程配置提供，不打印、不回传。
-   - 不自行重试；任何重试都必须回到父进程重新做预算预扣（第一阶段默认不重试）。
+   - 不自行重试；任何重试都必须回到父进程作为新请求重新做预算预扣
+     （第一阶段默认不重试）。
 3. emotion_budget.py
    - 供应商硬限额能力验证结果适配 + 跨进程共享预算账本（若需要）。
-   - 原子预扣、结算、异常/未知用量保守计入、fail-closed。
+   - 原子预扣；以 request_id 为键的原子一次性结算（reserved→settled/unknown）；
+     异常/未知用量保守计入；跨日结算归属原请求日期；fail-closed。
    - 独立 SQLite 预算库，不触碰 ophios.db 与 state 三 key。
 4. emotion_prompt.py（或独立常量文件）
-   - 情绪提取提示词、输出 JSON schema、版本号；不进入主聊天提示词。
+   - 情绪提取提示词、供应商请求封装、输出 JSON schema、版本号；不进入主聊天
+     提示词。完整请求序列化与 tokenizer 计数由 wrapper 在预扣前完成。
 5. tests/test_emotion_integration.py、tests/test_emotion_budget.py 等
    - 隔离测试环境中的 HTTP 入口、队列、子进程、预算、多进程测试。
 
@@ -182,8 +191,12 @@ E. 每日 Token 预算
 5.2 worker 生命周期
 - OPHIOS_EMOTION=1 时：启动时（或首次成功请求时）惰性创建队列与 worker 线程；
   worker 为受管线程，异常不得终止主服务或请求线程。
-- 单任务步骤：取任务 → 构建输入 → 预算预扣 → 子进程调用 → 预算结算 →
-  SQLite store 事务 → 关闭连接 → 记录脱敏结果。
+- 单任务步骤：取任务 → 创建受控预算 model_caller wrapper → 调用冻结的
+  update_emotions_sqlite(...)（内部按阶段2顺序读快照、构造 inputs、调用 wrapper
+  → wrapper 内完成预扣、启动子进程、usage 校验与结算 → wrapper 返回动作/抛异常
+  → 阶段2校验、第二把锁、BEGIN IMMEDIATE 写三 key）→ 连接关闭 → 记录脱敏结果。
+  不得在调用 update_emotions_sqlite 之前提前预扣，也不得在阶段2事务内发起模型
+  网络请求；精确顺序见 6.4。
 - worker 捕获所有 Exception（包括超时、预算拒绝、DB 错误、解析错误），记录状态，
   继续处理下一个任务；连续异常不自动无界重启或忙循环。
 - 正常退出：设置 stop 事件，最多等待 drain=5 秒；超时后放弃剩余内存任务
@@ -198,30 +211,100 @@ E. 每日 Token 预算
 ========================================================================
 六、独立子进程模型调用与真实硬超时
 ========================================================================
-6.1 子进程隔离边界
-- 父进程 worker 把最小化输入（含系统提示、有限上下文、目标字段）序列化为 JSON，
-  通过 stdin 传入子进程；子进程 stdout 只输出严格 JSON（动作/诊断 + usage）。
+6.1 子进程隔离边界与双管道约束
+- 父进程 worker 在预算预扣成功后才把完整供应商请求所需的最小化输入（含系统提示、
+  有限上下文、目标字段）序列化为受限大小 JSON，通过 stdin 传入子进程；子进程
+  stdout 只输出受限大小的严格 JSON（动作/诊断 + usage）。
 - 子进程不连接 DB、不写文件、不执行工具、不访问主进程内存；只允许发起目标模型
   HTTP 请求。凭据由受控配置传入，不写入命令行参数、日志或输出。
 - 子进程启动使用独立进程组/会话（start_new_session=True），以便超时终止整个组。
-- 第一阶段默认不重试；若未来启用重试，必须由父进程作为新调用重新预扣预算。
+- stdout 与 stderr 必须由父进程分别处理、并发持续排空，绝不能只读 stdout 而让
+  stderr 管道写满造成死锁：
+  - stdout 设硬上限（候选 64 KiB，最终按 schema 校验配置）并与 total task
+    timeout 共用；stderr 设硬上限（候选 16 KiB，只用于诊断分类）。
+  - 达到任一上限：立即停止读取、终止进程组并回收，记录 output_limit_exceeded
+    类别；不把超限内容当有效动作，也不把部分输出当成功结果。
+  - stdin 写入也必须有大小上限和超时；parent 写管道失败/管道提前关闭按子进程
+    失败处理并回收，不阻塞 worker。
+  - stderr 严禁原样进入日志；父进程仅将其归类为白名单错误类别（如 startup_failed、
+    child_nonzero_exit、oversize_output），不记录原文；凭据、用户原文、提示词
+    正文、cause/evidence 不得通过 stderr 或任何错误日志泄露。
+- 第一阶段默认不重试；若未来启用重试，必须由父进程作为新请求重新做完整预算
+  预扣，不得复用旧预扣或旧 request_id。
+
 6.2 硬超时执行步骤
 1) 记录 Popen 成功返回时刻 t0（在 Popen 返回后才开始计时，绝不声称覆盖 Popen
    启动耗时）。
-2) 与子进程交互；等待上限 60 秒（HARD_TIMEOUT_SEC）。
+2) 并发读取并排空 stdout/stderr（均有上限），同时写 stdin；整体等待上限为 60 秒
+   （HARD_TIMEOUT_SEC）。
 3) 超时：向子进程组发送 SIGTERM/必要时 SIGKILL，回收/等待子进程关闭管道并检查
    残留进程；若终止/回收失败，记录 hard_timeout_cleanup_failed 并保守按失败处理，
    阻断可能的并发堆积（如限制同时只允许一个模型子进程）。
-4) 子进程正常退出：解析 stdout JSON；非零退出、空输出、非法 JSON、超长输出、
-   schema 不符均归为模型失败，不将部分文本当有效动作。
-5) 父进程捕获并标准化为 HardTimeoutError / 模型失败，交给阶段2既有的
-   update_emotions 模型失败路径处理；不得影响主聊天。
-6.3 与阶段2接口的衔接
-- worker 把子进程调用封装为 model_caller(inputs, timeout=60) 传给阶段2
-  update_emotions/update_emotions_sqlite；model_call_adapter 仍负责超时异常归一。
+4) 子进程正常退出：校验 stdout 未超限且为严格 JSON；非零退出、空输出、非法 JSON、
+   超限输出、schema 不符、stderr 超限均归为模型失败，不将部分文本当有效动作。
+5) 父进程捕获并标准化为 HardTimeoutError / 模型失败，按阶段2既有异常语义处理；
+   不得影响主聊天。
+
+6.3 与冻结阶段2接口的衔接
+- 不修改 emotion.py / emotion_store.py。Runtime 必须通过冻结入口
+  update_emotions_sqlite(db_path, msg_key, wrapper, lock=..., now_fn=...,
+  monotonic_fn=..., timeout=..., busy_timeout_ms=...) 执行每项情绪任务。
+- update_emotions_sqlite 负责创建 SQLiteEmotionStore、调用
+  emotion.update_emotions(...)，并在 finally 中 close；Runtime 不自行创建
+  阶段2的 DB 连接，也不在调用 update_emotions_sqlite 前后手动改三 key。
+- wrapper 只作为 model_caller 注入，返回动作结果或按既有异常语义抛出异常；
+  model_call_adapter 仍负责把白名单超时异常归一为 HardTimeoutError。
 - 不修改 HARD_TIMEOUT_SEC、RECENT_CAP、衰减或任何冻结规则。
 - T74 真实底层客户端永久阻塞测试尚未完成；必须用真实 HTTP/阻塞客户端测试证明
   60 秒终止与回收有效，之后才能宣称硬超时验证通过，未通过前保持生产模型关闭。
+
+6.4 真实函数调用顺序与预算 wrapper 边界（必须严格实现）
+冻结代码的实际顺序是：
+  Runtime worker
+    → update_emotions_sqlite(db_path, msg_key, wrapper, ...)
+      → 创建 SQLiteEmotionStore（独立连接）
+      → emotion.update_emotions(msg_key, wrapper, ..., store=store)
+        → read_snapshot(now, lock, store.get) 读取三 key（第一把锁）
+        → build_model_inputs(snap) 构造阶段2真实 inputs
+        → model_call_adapter(wrapper, inputs, HARD_TIMEOUT_SEC)
+          → wrapper(inputs, timeout=HARD_TIMEOUT_SEC)：
+            (a) 校验 inputs 结构并构造最终发给供应商的完整请求（系统提示、
+                当前消息、有限上下文、消息封装/协议字段等全部计费内容）；
+            (b) 对完整请求用目标模型 tokenizer 精确计数或计算可证明安全上界；
+                无法证明上界时直接失败，不预扣、不启动子进程；
+            (c) 计算预扣额 = 输入上界 + max_output_tokens 硬上限 + 协议安全余量，
+                向共享预算账本原子申请预扣并取得唯一 request_id；余额不足、账本
+                异常、时钟异常或任何预扣失败则立即抛受控异常，零网络请求、
+                不启动子进程；
+            (d) 只有预扣成功才启动独立子进程执行模型 HTTP 请求，并从 Popen
+                返回时刻开始 60 秒计时；
+            (e) 子进程返回后校验退出状态、stdout JSON schema、usage 字段与
+                max_output_tokens；随后调用预算账本完成结算（可信 usage 按实际
+                input+output 结算；缺失/不完整/异常按保守规则处理）；
+            (f) 结算事务提交成功后，wrapper 才返回动作结果给 model_call_adapter
+                → 阶段2；若结算失败，绝不释放预扣、绝不把动作结果当成功返回，
+                抛受控异常并保持 fail-closed；超时抛 HardTimeoutError，其他模型
+                失败按既有异常语义抛出；
+        → model_call_adapter 返回/归一异常 → 阶段2记录 model_state
+        → 阶段2校验/清洗动作（sanitize_actions 等既有规则）
+        → 第二把锁 → BEGIN IMMEDIATE → 重新读取校验 → 三 key 同事务写/提交
+        → 返回状态；update_emotions_sqlite 的 finally 关闭 SQLite 连接
+        → Runtime worker 记录脱敏结果并清理任务/pending
+- 关键不变量：
+  1) 预扣发生在拿到阶段2真实构造的 inputs 并完成完整请求计数之后；不得在调用
+     update_emotions_sqlite 之前基于不完整信息盲目预扣。
+  2) 预算预扣失败（含 tokenizer 不可信、余额不足、账本异常）时零模型网络请求、
+     零子进程启动。
+  3) 模型网络请求只在 wrapper 内进行，位于阶段2 BEGIN IMMEDIATE 之前、SQLite
+     事务之外；阶段2事务内不得有任何网络调用。
+  4) 预算结算必须在 wrapper 返回阶段2之前完成；阶段2只看到已结算后的
+     动作结果或异常。
+  5) 每次实际网络重试都由父进程作为独立请求重新预扣、重新生成 request_id；
+     不复用旧预扣，子进程内部不重试。
+  6) wrapper 抛出的异常由冻结阶段2的 except 逻辑捕获，转为 MODEL_FAILED 等既有
+     状态并继续既有第二把锁/事务流程；模型或预算失败均不得影响主聊天。
+  7) Runtime 可在调用 update_emotions_sqlite 前检查“当日预算已耗尽/账本已熔断”
+     的粗粒度状态以尽早跳过，但该检查不能替代 wrapper 内的权威原子预扣。
 
 ========================================================================
 七、msg_key 与有限窗口幂等
@@ -267,15 +350,20 @@ E. 每日 Token 预算
 - 重置时区：Asia/Shanghai 目前仅为暂定建议，待用户确认；实现用单一配置项
   budget_tz，所有进程必须一致，禁止不同进程使用不同时区；确认前不得启用生产
   模型调用或把时区写成已定。
-9.2 调用前预扣（防止真实超额的唯一有效闸门）
-1) 父进程构造将发给模型的完整输入（含系统提示、有限上下文、封装/协议开销），
-   用与目标模型匹配的 tokenizer 计算精确输入或可证明的安全上界。
+9.2 调用前预扣（防止真实超额的唯一有效闸门；位于 wrapper 内）
+1) 预扣必须嵌入冻结阶段2调用的 model_caller wrapper：阶段2先 read_snapshot、
+   再 build_model_inputs(snap)，wrapper 收到真实 inputs 后才构造完整供应商请求
+   （含系统提示、当前消息、有限上下文、封装/协议开销等所有计费字段），再用与
+   目标模型匹配的 tokenizer 计算精确输入或可证明的安全上界。不得在调用
+   update_emotions_sqlite 之前凭不完整信息盲目预扣。
 2) 若 tokenizer 不可用、版本/模型不匹配、无法证明上界覆盖实际可能消耗：
-   拒绝调用，记录计数不可信，不发起请求。
+   wrapper 立即失败，不预扣、不启动子进程、不发起请求。
 3) max_output_tokens 必须设置为硬上限并随请求发送；预扣额 =
    输入上界 + max_output_tokens + 协议/格式安全余量。
-4) 所有 worker 向共享预算账本原子申请预扣；只有成功后才允许启动模型子进程。
-   余额不足、预扣失败、账本不可用、时钟异常一律不发起请求（fail-closed）。
+4) wrapper 向共享预算账本原子申请预扣并取得唯一 request_id；只有预扣事务成功
+   后，wrapper 才允许启动模型子进程。余额不足、预扣失败、账本不可用、时钟异常
+   一律零网络请求（fail-closed）。该失败按既有异常语义抛给阶段2，由阶段2记
+   MODEL_FAILED 并继续其冻结事务路径，不影响主聊天。
 5) 供应商侧若声称有每日 Token 硬限额，必须逐项验证：
    (a) 是输入+输出合计 Token 上限，不是费用/金额限额；
    (b) 支持每日额度且有明确可靠的重置时区/时刻；
@@ -289,13 +377,38 @@ E. 每日 Token 预算
   强制使用同一路径。
 - 以日期键（按最终确认的重置时区生成 YYYY-MM-DD）隔离当日额度；事务内完成
   “检查余额 + 原子预扣”，确保并发请求不会共享同一份剩余余额。
-- 每笔预扣有唯一 request_id，状态 reserved → settled/unknown；重启后对未结算
-  预扣不释放，仍计入当日已用（保守处理）。跨日只切换日期键，不提前释放未结算。
-- 结算：供应商返回的 usage 明确可信时，按实际 input+output 结算；实际小于预扣
-  退回差额；实际大于预扣记录差额和异常并立即阻止后续调用，但明确事后补扣不能
-  防止本次超额，因此绝不能把事后补扣当作防超额措施。
+- 每笔预扣有唯一 request_id，并持久记录该请求所属的 day_key（按最终确认重置
+  时区生成 YYYY-MM-DD）与 reserved_tokens；状态只能 reserved → settled 或
+  reserved → unknown，且每个 request_id 只允许转换一次。请求所属日期在预扣时
+  固定，后续结算一律以该 request_id 记录的原 day_key 为准。
+- 预扣事务：在 BEGIN IMMEDIATE 类写事务内检查当日可用额度并插入/更新该
+  request_id 的 reserved 记录，成功后提交；并发请求通过同一账本事务串行化，
+  不会共享同一份剩余余额。账本提交成功之前不得启动子进程。
+- 结算事务与幂等：结算使用写事务 + 条件更新，只允许
+  UPDATE ... SET state='settled'/actual... WHERE request_id=? AND state='reserved'
+  这一种一次性转换；必须检查受影响行数==1。若影响行数为 0（该 request_id
+  已是 settled/unknown、重复回调、重复结算或父进程重启后重放），视为幂等无操作，
+  绝不再次退款、再次扣减或改变已结算金额。退款差额只在该唯一转换的同一事务内
+  调整原 day_key 的额度，禁止把“写结算状态”和“退款”拆成两个可重复执行的步骤。
+- 结算口径：供应商 usage 明确可信时，按实际 input+output 结算；实际小于预扣时，
+  仅在同一原子结算事务中把差额退回原请求 day_key 的可用额度；实际大于预扣时
+  记录 overrun 差额和异常并立即阻止后续调用，但明确事后补扣不能防止本次超额，
+  绝不能把事后补扣当作防超额措施。
+- 跨日语义：若请求在 D 日发出并预扣，usage/子进程结果在 D+1 日才返回，结算必须
+  更新 request_id 所属的 D 日账本并把差额退回 D 日，不得把退款或扣减记到 D+1；
+  D+1 日的新额度不受该迟到结算影响。跨日只切换新请求的 day_key，不提前释放
+  任何未结算预扣。
+- 崩溃/重启语义：进程崩溃后，未结算的 reserved 预扣继续占用其原请求 day_key 的
+  额度，不自动释放、不迁移到次日；父进程重启不得把 reserved 重置为可用额度。
+  未结算记录保持占用直至有合法一次结算/unknown 转换；无法确认的按 reserved
+  全额保守占用。
 - usage 缺失、不完整、语义不明确、超时、断连、子进程崩溃、超过 max_output_tokens
-  校验：按预扣额保守计入且不释放，禁止按较小数字结算或继续无限调用。
+  校验：必须在原 day_key 上以一次性条件更新转为 unknown，并继续按预扣额全额
+  计入（不退差额），禁止按较小数字结算或继续无限调用。
+- 账本写入失败/事务回滚/提交结果不确定：不得释放额度、不得记为 settled；原
+  reserved 记录及占用保持有效，并触发 fail-closed（停止当天后续情绪模型调用）。
+  只有账本事务明确成功后才能向阶段2返回动作；若结算失败，wrapper 抛受控异常，
+  绝不释放预扣，主聊天正常。
 - 每次重试都是新请求：必须重新做完整预算预扣，不复用旧预扣；第一阶段默认不重试。
 - 账本异常/损坏/写失败/时钟异常：fail-closed，停止当天后续情绪模型调用，主聊天
   正常；不默默删除账本或跳过预算检查。
@@ -361,16 +474,26 @@ B. 队列与故障隔离
 - 满队列丢弃计数且主聊天不阻塞；enqueue 抛异常不影响响应。
 - worker 异常/卡死/重启/关闭 drain 超时按 best-effort 语义；不写持久队列。
 - 同 msg_key pending 重复投递去重；任务结束清理；重启后去重表消失符合边界。
-C. 子进程硬超时
+C. 子进程硬超时与双管道边界
 - 用真实阻塞 HTTP 服务/子进程测试：Popen 后 60 秒超时触发 SIGTERM/SIGKILL、
   进程组清理、管道关闭、子进程回收；Popen 启动耗时不被计入 60 秒窗口。
-- 子进程崩溃、非零退出、空/非法/超大 JSON、stdout 混入日志、终止失败等路径。
+- 子进程异常退出、非零退出、空/非法 JSON、stdout 混入日志、终止失败、管道提前
+  关闭等路径。
+- stdout/stderr 分别并发排空：分别用持续写满 stderr 与同时写满 stdout 的子进程
+  验证不会因管道缓冲区写满而死锁；分别超限时终止回收并记输出超限类别。
+- stderr 不原样进入日志；验证错误日志只含白名单错误类别/状态码，不含凭据、
+  用户原文、提示词正文或 cause/evidence 明文。
 - 标记 T74 的模拟版与真实底层客户端版；模拟通过不等于 T74 真实验证完成。
-D. 预算
+D. 预算与账本
 - 临时预算账本多进程/多 worker 并发争抢最后余额，确认不超 50,000；
-- 预扣失败/余额不足时零网络调用；输入上界、max_output_tokens、安全余量、
-  输出超限、usage 延迟/缺失、实际>预扣异常、每次重试重新预扣；
-- 账本损坏/锁失败/时钟异常 fail-closed；预算耗尽主聊天正常；
+- 预扣失败/余额不足/ tokenizer 不可信/账本异常时零子进程、零网络调用；
+- 输入上界、max_output_tokens、安全余量、输出超限、usage 延迟/缺失、实际>预扣
+  异常、每次重试重新预扣；
+- 账本损坏/锁失败/写失败/提交不确定/时钟异常 fail-closed；预算耗尽主聊天正常；
+- 幂等与跨日：同一 request_id 重复结算/重复回调不重复退款；并发两个结算是
+  一个成功一个幂等无操作；D 日请求 D+1 才返回 usage 时只结算并退款到 D 日，
+  D+1 日额度不受影响；父进程崩溃/重启后未结算 reserved 仍占原 day_key，不自动
+  释放；结算写失败后额度不被释放；未知 usage 转 unknown 并全额占用。
 - 使用可控时钟测试跨日重置（时区配置项），确认 Asia/Shanghai 只是默认建议、
   改为其他时区配置时不改代码。
 E. SQLite/并发
@@ -379,6 +502,26 @@ E. SQLite/并发
 F. 隐私与日志
 - 全链路日志扫描无用户原文/cause/evidence/凭据；子进程无 DB/文件访问；
   OPHIOS_EMOTION=0 无队列/线程/连接/预算库/子进程/模型请求/写库。
+G. 真实阶段2接口集成测试（不得用模拟函数替代整个阶段2流程）
+- 测试必须直接调用冻结的 update_emotions_sqlite()，并在临时数据库上创建与生产
+  兼容的既有 state(k,v) 表（k 主键文本、v 文本，匹配 state_get/state_set 的
+  SELECT v FROM state WHERE k=? 与 upsert 语义）；不得建新表、不得改三 key。
+- 按场景控制三 key 的存在状态（全缺失、仅部分存在、合法 JSON、损坏 JSON、seq
+  缺失/非法等）；测试辅助代码不得自动补写缺失 key，不改变阶段2原有缺失 key
+  语义（缺失即按冻结逻辑处理，emotion_seq 为 None 时不写）。
+- 通过注入受控 model_caller wrapper 完成真实预算预扣和子进程调用，验证：
+  1) wrapper 收到的是阶段2 read_snapshot 后由 build_model_inputs(snap) 真实构造
+     的 inputs（与测试独立计算/捕获的输入一致），不是手写固定输入；
+  2) 预扣成功（账本提交）之前没有启动子进程、没有任何模型网络请求；
+  3) 预算结算事务完成之后 wrapper 才返回阶段2（用事件序列/ledger spy 与
+     wrapper 返回值观测确认）；
+  4) 阶段2在 wrapper 返回后才进入第二把锁与 BEGIN IMMEDIATE，三 key 事务、
+     失败/回滚语义仍按冻结规则执行；模型调用期间无打开的阶段2 SQLite 事务；
+  5) 无论成功、模型失败、超时、预算预扣/结算失败，update_emotions_sqlite 最终
+     都通过其 finally 关闭 SQLite 连接（测试可用仅测试侧连接/资源追踪验证，
+     不修改冻结代码）；
+  6) 所有模型或预算失败都只返回冻结状态，模拟主聊天入口的响应、消息落库和
+     状态码保持不变，不影响主聊天。
 
 12.2 需要单独授权/真实环境后才能完成
 - 只读核对当前生产 server.py、QQ bridge.py、实际进程拓扑。
@@ -390,7 +533,12 @@ F. 隐私与日志
 - 阶段2既有测试 181 passed/5 skipped 不被破坏；新增接入测试全部通过。
 - 所有准入/队列/超时/预算/隐私/开关测试通过，主聊天答案、状态码、会话、正常
   落库不受影响；任何情绪失败不改变主回复。
-- 预算账本多进程并发不超 50,000 tokens；预扣失败零模型请求；usage 未知保守处理。
+- 预算账本多进程并发不超 50,000 tokens；预扣失败零子进程零网络请求；usage 未知
+  保守处理；request_id 单次原子结算、重复结算不重复退款、跨日结算归属原请求日、
+  崩溃重启不释放未结算预扣、账本写失败不释放额度均通过测试。
+- 真实 update_emotions_sqlite() 集成测试通过：wrapper 收到真实 inputs、预扣成功
+  后才启动子进程、结算完成后才返回阶段2、事务顺序与连接关闭符合冻结规则。
+- stdout/stderr 双管道并发排空与各自上限测试通过，无死锁、stderr 原文不入日志。
 - 硬超时真实阻塞测试通过前，生产模型调用开关保持关闭且不宣称超时验证通过。
 - 部署前完成代码审阅、只读生产核对、DB 授权与回滚预案；任何线上动作分别授权。
 

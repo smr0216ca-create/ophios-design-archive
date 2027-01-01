@@ -329,8 +329,8 @@ def test_chat_adapter_swallows_enqueue_failure_and_preserves_main_response():
 
 def test_child_simultaneous_pipe_pressure_is_bounded():
     script = (
-        "import os,time; "
-        "for i in range(200): "
+        "import os,time\n"
+        "for i in range(200):\n"
         " os.write(1,b'x'*4096); os.write(2,b'y'*4096)"
     )
     with pytest.raises(ModelCallError, match="child_output_limit_exceeded"):

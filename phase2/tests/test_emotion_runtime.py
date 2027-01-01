@@ -514,3 +514,42 @@ def test_worker_recovers_after_task_exception_and_releases_dedupe():
         assert runtime.try_enqueue({"msg_key": "msg_bad"})
     finally:
         runtime.close()
+
+
+def test_runtime_close_drains_queued_tasks_until_deadline_and_rejects_new_work():
+    from emotion_runtime import EmotionRuntime, RuntimeConfig
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    completed = []
+
+    def processor(task):
+        if task["msg_key"] == "msg_first":
+            first_started.set()
+            assert release_first.wait(2)
+        completed.append(task["msg_key"])
+
+    runtime = EmotionRuntime(
+        RuntimeConfig(enabled=True, queue_size=4, workers=1, drain_timeout_sec=1.5),
+        processor,
+    )
+    assert runtime.try_enqueue({"msg_key": "msg_first"})
+    assert first_started.wait(2)
+    assert runtime.try_enqueue({"msg_key": "msg_second"})
+
+    closer = threading.Thread(target=runtime.close)
+    closer.start()
+    try:
+        deadline = time.monotonic() + 1
+        while not runtime._stop.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert runtime._stop.is_set()
+        assert runtime.try_enqueue({"msg_key": "msg_after_close"}) is False
+        release_first.set()
+        closer.join(timeout=2)
+        assert not closer.is_alive()
+        assert completed == ["msg_first", "msg_second"]
+        assert all(not worker.is_alive() for worker in runtime._threads)
+    finally:
+        release_first.set()
+        closer.join(timeout=2)

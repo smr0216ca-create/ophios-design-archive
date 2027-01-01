@@ -20,6 +20,15 @@ from emotion_runtime import (
 )
 
 
+def _reserve_in_process(db_path, results):
+    ledger = BudgetLedger(db_path, daily_limit=100)
+    try:
+        ledger.reserve("2027-01-02", 30)
+        results.put(True)
+    except BudgetError:
+        results.put(False)
+
+
 def test_budget_reserve_is_atomic_under_concurrency(tmp_path):
     path = str(tmp_path / "budget.db")
     ledgers = [BudgetLedger(path, daily_limit=100) for _ in range(8)]
@@ -248,17 +257,9 @@ def test_budget_ledger_is_shared_across_processes(tmp_path):
     path = str(tmp_path / "shared-budget.db")
     BudgetLedger(path, daily_limit=100)
 
-    def reserve_worker(db_path, results):
-        ledger = BudgetLedger(db_path, daily_limit=100)
-        try:
-            ledger.reserve("2027-01-02", 30)
-            results.put(True)
-        except BudgetError:
-            results.put(False)
-
     ctx = multiprocessing.get_context("spawn")
     results = ctx.Queue()
-    workers = [ctx.Process(target=reserve_worker, args=(path, results))
+    workers = [ctx.Process(target=_reserve_in_process, args=(path, results))
                for _ in range(6)]
     for process in workers:
         process.start()

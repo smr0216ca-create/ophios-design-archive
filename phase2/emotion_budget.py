@@ -105,6 +105,13 @@ class BudgetLedger:
                 (request_id, day_key, reserved_tokens))
             con.execute("COMMIT")
             return Reservation(request_id, day_key, reserved_tokens)
+        except sqlite3.IntegrityError as exc:
+            if con.in_transaction:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+            raise BudgetError("request_id_conflict") from exc
         except Exception:
             if con.in_transaction:
                 try:
@@ -135,28 +142,27 @@ class BudgetLedger:
                 con.execute("COMMIT")
                 return False
             if state == "settled":
-                con.execute("""
+                cur = con.execute("""
                     UPDATE budget_requests
                     SET state='settled',actual_tokens=?,settled_at=CURRENT_TIMESTAMP
                     WHERE request_id=? AND state='reserved'
                 """, (actual_tokens, request_id))
-                if actual_tokens > reserved:
-                    con.execute("""
-                        INSERT INTO budget_days(day_key,blocked,block_reason)
-                        VALUES(?,1,'usage_overrun')
-                        ON CONFLICT(day_key) DO UPDATE SET
-                            blocked=1,block_reason='usage_overrun'
-                    """, (day_key,))
             else:
-                con.execute("""
+                cur = con.execute("""
                     UPDATE budget_requests
                     SET state='unknown',actual_tokens=NULL,settled_at=CURRENT_TIMESTAMP
                     WHERE request_id=? AND state='reserved'
                 """, (request_id,))
-            changed = con.execute("SELECT changes()").fetchone()[0]
-            if changed != 1:
-                con.execute("COMMIT")
+            if cur.rowcount != 1:
+                con.execute("ROLLBACK")
                 return False
+            if state == "settled" and actual_tokens > reserved:
+                con.execute("""
+                    INSERT INTO budget_days(day_key,blocked,block_reason)
+                    VALUES(?,1,'usage_overrun')
+                    ON CONFLICT(day_key) DO UPDATE SET
+                        blocked=1,block_reason='usage_overrun'
+                """, (day_key,))
             con.execute("COMMIT")
             return True
         except Exception:

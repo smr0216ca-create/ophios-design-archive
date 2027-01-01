@@ -553,3 +553,132 @@ def test_runtime_close_drains_queued_tasks_until_deadline_and_rejects_new_work()
     finally:
         release_first.set()
         closer.join(timeout=2)
+
+
+def test_budget_late_settlement_keeps_original_day_and_does_not_touch_new_day(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "cross-day.db"), daily_limit=100)
+    old = ledger.reserve("2027-01-02", 60)
+    new = ledger.reserve("2027-01-03", 70)
+    # Usage for the old request arrives after the day has rolled over.
+    assert ledger.settle(old.request_id, 15) is True
+    assert ledger.used_tokens("2027-01-02") == 15
+    assert ledger.used_tokens("2027-01-03") == 70
+    assert ledger.used_tokens("2027-01-04") == 0
+    assert ledger.settle(new.request_id, 20) is True
+    assert ledger.used_tokens("2027-01-03") == 20
+
+
+def test_budget_settlement_write_failure_preserves_reservation(tmp_path):
+    path = str(tmp_path / "settle-fail.db")
+    ledger = BudgetLedger(path, daily_limit=100)
+    reservation = ledger.reserve("2027-01-02", 60)
+    con = sqlite3.connect(path)
+    try:
+        con.execute(
+            "CREATE TRIGGER reject_settled BEFORE UPDATE ON budget_requests "
+            "WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT,'forced_settle_failure'); END"
+        )
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(sqlite3.DatabaseError):
+        ledger.settle(reservation.request_id, 20)
+    # Failed settlement must not release or shrink the reservation.
+    assert ledger.used_tokens("2027-01-02") == 60
+    con = sqlite3.connect(path)
+    try:
+        con.execute("DROP TRIGGER reject_settled")
+        con.commit()
+    finally:
+        con.close()
+    assert ledger.settle(reservation.request_id, 20) is True
+    assert ledger.used_tokens("2027-01-02") == 20
+
+
+def test_budget_duplicate_request_id_reserve_fails_closed(tmp_path, monkeypatch):
+    import emotion_budget
+
+    path = str(tmp_path / "duplicate-id.db")
+    ledger = BudgetLedger(path, daily_limit=100)
+
+    class FixedUUID:
+        hex = "duplicate_request_id"
+
+    monkeypatch.setattr(emotion_budget.uuid, "uuid4", lambda: FixedUUID())
+    first = ledger.reserve("2027-01-02", 30)
+    assert first.request_id == "duplicate_request_id"
+    with pytest.raises(BudgetError, match="request_id_conflict"):
+        ledger.reserve("2027-01-02", 30)
+    assert ledger.used_tokens("2027-01-02") == 30
+
+
+def test_budget_duplicate_settle_and_unknown_only_one_transition_wins(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "race.db"), daily_limit=100)
+    reservation = ledger.reserve("2027-01-02", 50)
+    barrier = threading.Barrier(3)
+    outcomes = []
+    lock = threading.Lock()
+
+    def run(fn):
+        barrier.wait()
+        value = fn()
+        with lock:
+            outcomes.append(value)
+
+    t1 = threading.Thread(target=run, args=(lambda: ledger.settle(reservation.request_id, 10),))
+    t2 = threading.Thread(target=run, args=(lambda: ledger.mark_unknown(reservation.request_id),))
+    t1.start()
+    t2.start()
+    barrier.wait()
+    t1.join(2)
+    t2.join(2)
+    assert sorted(outcomes) == [False, True]
+    # Winner decides usage; either way there is exactly one terminal transition.
+    assert ledger.used_tokens("2027-01-02") in (10, 50)
+    assert ledger.settle(reservation.request_id, 1) is False
+    assert ledger.mark_unknown(reservation.request_id) is False
+
+
+def test_runtime_close_before_start_rejects_start_and_enqueue():
+    from emotion_runtime import EmotionRuntime, RuntimeConfig
+
+    runtime = EmotionRuntime(RuntimeConfig(enabled=True, queue_size=4), lambda task: None)
+    runtime.close()
+    assert runtime.start() is False
+    assert runtime._threads == []
+    assert runtime.try_enqueue({"msg_key": "msg_after_close"}) is False
+
+
+def test_runtime_close_timeout_abandons_queued_tasks_and_returns():
+    from emotion_runtime import EmotionRuntime, RuntimeConfig
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    completed = []
+
+    def processor(task):
+        if task["msg_key"] == "msg_first":
+            first_started.set()
+            assert release_first.wait(3)
+        completed.append(task["msg_key"])
+
+    runtime = EmotionRuntime(
+        RuntimeConfig(enabled=True, queue_size=4, workers=1, drain_timeout_sec=0.2),
+        processor,
+    )
+    assert runtime.try_enqueue({"msg_key": "msg_first"})
+    assert first_started.wait(2)
+    assert runtime.try_enqueue({"msg_key": "msg_second"})
+    assert runtime.try_enqueue({"msg_key": "msg_third"})
+    started = time.monotonic()
+    runtime.close()
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.15
+    assert elapsed < 1.0, "close must return after drain deadline even if a task is slow"
+    assert runtime.try_enqueue({"msg_key": "msg_late"}) is False
+    assert completed == []
+    release_first.set()
+    runtime._threads[0].join(timeout=2)
+    assert not runtime._threads[0].is_alive()
+    # In-flight task was allowed to finish; tasks still queued at deadline were abandoned.
+    assert completed == ["msg_first"]

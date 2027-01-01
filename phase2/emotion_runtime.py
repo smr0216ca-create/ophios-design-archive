@@ -390,6 +390,8 @@ class EmotionRuntime:
         if not self.config.enabled:
             return False
         with self._start_lock:
+            if self._stop.is_set():
+                return False
             if self._threads:
                 return True
             for index in range(max(1, self.config.workers)):

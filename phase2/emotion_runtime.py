@@ -356,7 +356,7 @@ class BudgetedModelCaller:
                 except Exception:
                     # Reserved amount remains charged; never refund on ledger failure.
                     pass
-            if isinstance(exc, (BudgetError, ModelCallError)):
+            if isinstance(exc, (BudgetError, ModelCallError, ChildTimeout)):
                 raise
             raise ModelCallError("model_call_failed") from exc
 

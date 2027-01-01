@@ -195,3 +195,16 @@ def test_real_phase2_sqlite_entry_receives_real_inputs_and_closes(tmp_path):
     verify.execute("BEGIN IMMEDIATE")
     verify.execute("ROLLBACK")
     verify.close()
+
+def test_child_stderr_limit_is_enforced_without_logging_content():
+    script = "import sys,time; sys.stderr.write('x'*8192); sys.stderr.flush(); time.sleep(2)"
+    with pytest.raises(ModelCallError, match="child_output_limit_exceeded"):
+        run_child([sys.executable, "-c", script], {"x": 1},
+                  timeout=1, max_stderr_bytes=1024)
+
+
+def test_child_stdout_limit_is_enforced():
+    script = "print('x'*8192)"
+    with pytest.raises(ModelCallError, match="child_output_limit_exceeded"):
+        run_child([sys.executable, "-c", script], {"x": 1},
+                  timeout=1, max_stdout_bytes=1024)

@@ -1,0 +1,112 @@
+Ophios（玄逸）Phase 2 聊天入口隔离接入 · 第三轮测试与修复报告
+日期：2027-01-02
+性质：隔离环境代码审查、修复与测试报告；不构成生产接入或生产模型验证
+
+一、执行对象与边界
+- 实施分支：impl/phase2-chat-integration-isolated-20270102
+- 本轮起点 commit：6bda990dbf96842bc27ca33f0b9971f04fa88518
+- 本轮代码/测试提交：283be451c122a348ccce2851c2a128af6ab3a0fd
+- 最终提交 SHA：以包含本报告的提交后的分支 HEAD 为准（见交付回复）
+- main：b1fbaee68f6c0e21dee41a4741fee9977aec858a，未修改
+- 冻结基线 commit：11270ca5176f5d253fe544ed3ae382dd97b94444
+- 冻结 tag：phase2-stage2-approved-20270102，未移动
+- 未修改 phase2/emotion.py、phase2/emotion_store.py 及冻结测试文件
+- 未读取或操作线上服务器、线上数据库
+- 未接入真实供应商，未启用生产模型，未部署或重启服务
+
+二、Worker 优雅关闭审查结论
+1) 正常排空：close() 在锁内设置 drain deadline 并置 stop；worker 在 stop 后仍继续
+   从队列取任务，直到队列为空或到达 deadline。已有测试
+   test_runtime_close_drains_queued_tasks_until_deadline_and_rejects_new_work 覆盖
+   正常排队任务排空与关闭期间拒绝新任务。
+2) 关闭期间拒绝新任务：try_enqueue() 与 close() 共用 _start_lock，并在锁内检查
+   _stop；一旦关闭开始，新任务返回 False。
+3) 超时返回：close() 最多等待到 drain deadline 后返回，仍留在内存队列中的任务
+   按 best-effort 语义放弃；已经运行中的任务允许自然结束，worker 在任务返回后
+   不会再取新任务并退出。Python 线程本身不能强制中止，本轮不引入不可控强制杀线程。
+4) 发现并修复边界：close() 发生在首次 start() 之前时，原 start() 仍可能新建
+   worker 线程。已修复 start() 在 _start_lock 内先检查 _stop，关闭后 start()
+   返回 False，不创建线程、不再接受任务。
+5) 新增测试：
+   - test_runtime_close_before_start_rejects_start_and_enqueue
+   - test_runtime_close_timeout_abandons_queued_tasks_and_returns
+     （验证 close 在 drain 超时后约 0.2 秒返回、拒绝新任务、排队任务被放弃、
+       释放阻塞任务后 worker 退出且只完成 in-flight 的首个任务）
+
+三、预算账本安全性审查与修复
+1) 并发预扣：reserve() 在 BEGIN IMMEDIATE 事务内读取当天使用量并插入 reserved
+   记录；现有线程并发测试与 spawn 多进程测试通过，未发现超额预扣。
+2) 异常退出/重启：reserved 记录持久保留，重开账本后仍全额占用；子进程异常退出
+   后 BudgetedModelCaller 标记 unknown / 保留预扣，现有测试通过。
+3) 结算失败：_finish() 失败时回滚事务，不释放预扣。本轮新增触发器强制失败测试，
+   确认失败后 used_tokens 保持原预扣额，故障解除后仍可正确一次结算。
+4) 跨日：结算始终按 request_id 记录的原 day_key 归属；新增测试验证 D 日请求在
+   D+1 日结算只修改 D 日，D+1 日额度不受影响。
+5) 重复 request_id：
+   - reserve() 生成 request_id 发生主键冲突时，原实现透出 sqlite3.IntegrityError；
+     现改为回滚并抛 BudgetError("request_id_conflict")，保持 fail-closed 且不新增
+     占用。
+   - settle()/mark_unknown() 的重复/并发回调只允许一次 reserved→终态转换；
+     新增 settle 与 mark_unknown 并发测试，断言恰好一个成功，后续重复调用均返回
+     False，不重复退款。
+6) 结算原子性修复：_finish() 原使用 SELECT changes() 判断更新结果，现改为直接
+   使用条件 UPDATE 的 cursor.rowcount；仅 rowcount==1 才在同一事务中继续写入
+   overrun 的 blocked 标记并提交，否则回滚返回 False，避免依赖上一条语句的
+   changes() 语义。
+7) 新增测试：
+   - test_budget_late_settlement_keeps_original_day_and_does_not_touch_new_day
+   - test_budget_settlement_write_failure_preserves_reservation
+   - test_budget_duplicate_request_id_reserve_fails_closed
+   - test_budget_duplicate_settle_and_unknown_only_one_transition_wins
+
+四、本轮代码变更文件
+- phase2/emotion_runtime.py
+  * start() 在关闭后拒绝启动 worker，避免 close-before-start 后仍创建线程。
+- phase2/emotion_budget.py
+  * reserve() 将重复 request_id 主键冲突归一为 BudgetError 并回滚。
+  * _finish() 改为基于 UPDATE rowcount 的原子判定，阻塞标记与结算同事务。
+- phase2/tests/test_emotion_runtime.py
+  * 新增 6 项关闭边界与预算账本安全测试（共增加 129 行测试）。
+- 未修改冻结文件，未修改生产入口，未新增依赖。
+
+五、完整测试执行结果
+执行环境：Linux，Python 3.12.11，pytest 9.2.0
+执行命令：cd phase2 && python -m pytest -q tests
+本地结果：212 passed, 5 skipped, 0 failed
+
+新增六项测试单独执行结果：6 passed, 25 deselected
+- test_budget_late_settlement_keeps_original_day_and_does_not_touch_new_day PASSED
+- test_budget_settlement_write_failure_preserves_reservation PASSED
+- test_budget_duplicate_request_id_reserve_fails_closed PASSED
+- test_budget_duplicate_settle_and_unknown_only_one_transition_wins PASSED
+- test_runtime_close_before_start_rejects_start_and_enqueue PASSED
+- test_runtime_close_timeout_abandons_queued_tasks_and_returns PASSED
+
+跳过项仍为既有环境边界（T62/T63/T64/T65/T74）：
+- T62 部署前运维只读检查：无线上 DB 权限
+- T63 备份逐字节留档：不接触线上数据
+- T64 迁移中途失败人工流程：未获迁移授权
+- T65 未授权不迁移检查：不执行迁移
+- T74 永久阻塞真实底层 HTTP 客户端 60 秒实测：未启用模型调用、不跑真实网络等待
+
+六、CI 结果与链接
+- 本轮代码/测试提交 283be451c122a348ccce2851c2a128af6ab3a0fd 的 GitHub Actions：
+  Run ID：53188816177
+  状态：completed / success
+  链接：https://github.com/smr0216ca-create/ophios-design-archive/actions/runs/53188816177
+- 工作流文件：.github/workflows/phase2-isolated.yml
+- 说明：包含本报告的最终文档提交会触发同一工作流；代码测试结果以上述提交运行
+  为准，最终分支 HEAD 以交付回复为准。
+
+七、T74 与未解决问题（明确不冒充通过）
+- T74 仍为 SKIPPED / 未验证：本轮的本地 HTTP 阻塞测试使用 0.35 秒测试超时，
+  只验证隔离实现的子进程硬超时机制，不能替代 T74 的 60 秒真实底层客户端
+  永久阻塞实测，不得宣称生产硬超时已验证通过。
+- 真实供应商、模型、Tokenizer 与完整 usage 口径尚未接入验证。
+- 50,000 Token/自然日生产硬上限仍仅由隔离账本和测试计数器验证，不等于供应商
+  侧生产硬上限已验证。
+- 每日预算重置时区仍待用户确认，未擅自采用 Asia/Shanghai。
+- 生产 server.py / QQ bridge.py 尚未只读核对与挂接。
+- 线上数据库状态、seq 初始化、真实部署/重启/灰度均未授权、未执行。
+- 结论：本轮修复与新增边界测试已真实执行，隔离回归 212 passed/5 skipped；
+  T74 与生产模型验证继续保持未通过/关闭状态。

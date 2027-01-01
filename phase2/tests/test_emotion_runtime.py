@@ -29,6 +29,14 @@ def _reserve_in_process(db_path, results):
         results.put(False)
 
 
+def _settle_in_process(db_path, request_id, results):
+    ledger = BudgetLedger(db_path, daily_limit=100)
+    try:
+        results.put(ledger.settle(request_id, 20))
+    except Exception as exc:
+        results.put("error:%s" % exc)
+
+
 def test_budget_reserve_is_atomic_under_concurrency(tmp_path):
     path = str(tmp_path / "budget.db")
     ledgers = [BudgetLedger(path, daily_limit=100) for _ in range(8)]
@@ -682,3 +690,93 @@ def test_runtime_close_timeout_abandons_queued_tasks_and_returns():
     assert not runtime._threads[0].is_alive()
     # In-flight task was allowed to finish; tasks still queued at deadline were abandoned.
     assert completed == ["msg_first"]
+
+
+def test_budget_duplicate_settlement_across_processes_is_idempotent(tmp_path):
+    import multiprocessing
+
+    path = str(tmp_path / "cross-process-settle.db")
+    ledger = BudgetLedger(path, daily_limit=100)
+    reservation = ledger.reserve("2027-01-02", 80)
+    ctx = multiprocessing.get_context("spawn")
+    results = ctx.Queue()
+    workers = [ctx.Process(target=_settle_in_process,
+                           args=(path, reservation.request_id, results))
+               for _ in range(2)]
+    for process in workers:
+        process.start()
+    for process in workers:
+        process.join(10)
+        assert process.exitcode == 0
+    outcomes = [results.get(timeout=2) for _ in workers]
+    assert sorted(outcomes) == [False, True]
+    assert BudgetLedger(path, daily_limit=100).used_tokens("2027-01-02") == 20
+
+
+def test_budget_operations_do_not_leak_file_descriptors(tmp_path):
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("requires /proc/self/fd")
+    ledger = BudgetLedger(str(tmp_path / "fd.db"), daily_limit=1000)
+    before = len(os.listdir("/proc/self/fd"))
+    for i in range(25):
+        reservation = ledger.reserve("2027-01-02", 30)
+        assert ledger.settle(reservation.request_id, 10) is True
+        assert ledger.used_tokens("2027-01-02") >= 10
+    after = len(os.listdir("/proc/self/fd"))
+    assert after <= before + 2, "budget ledger leaked connections/file descriptors"
+
+
+def test_t074_isolated_real_requests_client_hard_timeout_60s():
+    """T74 隔离版：真实 requests 客户端连接真实本地阻塞 HTTP 服务，默认 60 秒硬超时。"""
+    import http.server
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            entered.set()
+            release.wait(120)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"late")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = "http://127.0.0.1:%d/" % server.server_port
+    script = (
+        "import requests\n"
+        "requests.get(" + repr(url) + ", timeout=300)\n"
+    )
+    spawned = []
+
+    def capturing_popen(*args, **kwargs):
+        proc = subprocess.Popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(ChildTimeout, match="hard_timeout"):
+            run_child([sys.executable, "-c", script], {"request": "t74-blocked"},
+                      timeout=60.0, popen_factory=capturing_popen)
+        elapsed = time.monotonic() - started
+        assert entered.is_set(), "real requests client never reached blocking HTTP server"
+        assert elapsed >= 59.5, "hard timeout fired too early"
+        assert elapsed < 75.0, "hard timeout took too long"
+        assert len(spawned) == 1
+        assert spawned[0].poll() is not None, "child process was not reaped"
+        assert spawned[0].returncode not in (None, 0), "child process was not terminated"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

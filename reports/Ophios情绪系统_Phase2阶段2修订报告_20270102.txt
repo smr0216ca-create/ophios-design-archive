@@ -1,0 +1,67 @@
+Ophios 情绪系统 Phase 2 · 阶段 2 小范围修订报告
+日期：2027-01-02
+基线：GitHub commit fef2185
+修订依据：ChatGPT《Ophios Phase 2 · 阶段2小范围修订》
+
+一、修订结论
+阶段 2 架构不变：SQLite 单连接、第二把锁前 BEGIN IMMEDIATE、同一事务写入 emotions /
+emotion_tombstones / emotion_seq。仅统一事务开启后提前返回与异常路径的回滚失败语义。
+
+二、改动内容（emotion.py）
+1. 新增 _abort_tx(store, tx_open, status)：
+   - 未开启事务：直接返回原业务状态；
+   - 已开启事务且 ROLLBACK 成功：返回原业务状态；
+   - 已开启事务且 ROLLBACK 失败：返回 {"status":"TX_FAILED","rollback_failed":true}。
+2. 以下提前返回路径统一改为 _abort_tx：
+   - 第二把锁 emotions / tombstones 解析或结构损坏（原错误写法 CORRUPT+rollback_failed 已移除）；
+   - 第二把锁时间戳窗口校验失败（原 CORRUPT）；
+   - merge_tombstones 冲突（原 VALIDATION_FAILED）；
+   - assign_ids 返回 None（原 VALIDATION_FAILED）；
+   - validate_final_state 失败（原 VALIDATION_FAILED）。
+3. 事务开启后意外异常：内层 except 先检查 _rollback_store 返回值；
+   - 回滚失败：记录 rollback_failed 与 unexpected_exception，直接返回
+     {"status":"TX_FAILED","rollback_failed":true}，不再被外层 ERROR 覆盖；
+   - 回滚成功或未开事务：继续抛出，由外层返回 ERROR。
+4. _rollback_store 保持一致：仅在 ROLLBACK 抛异常时记录一次 rollback_failed 并返回 False；
+   所有路径每次只调用一次 ROLLBACK，不重复执行、不重复记日志。
+5. 未改动：BEGIN/写入/COMMIT 失败仍返回 TX_FAILED；成功事务的业务逻辑、阶段 1 纯函数、
+   表结构与冻结规则均未修改。
+
+三、测试结果
+命令：python3 -m pytest -q tests/test_emotion.py tests/test_sqlite_store.py
+结果：181 passed, 5 skipped, 0 failed
+（阶段 1：155 passed, 5 skipped；阶段 2：26 passed）
+
+四、新增测试覆盖清单（tests/test_sqlite_store.py）
+1. test_revision_1_second_lock_timestamp_fail_rollback_fail：
+   第二把锁时间戳失败 + ROLLBACK 失败 → TX_FAILED、rollback_failed=True、独立 rollback_failed 日志，仅一次 ROLLBACK。
+2. test_revision_1b_timestamp_fail_rollback_ok_keeps_corrupt：
+   时间戳失败 + ROLLBACK 成功 → 保持 CORRUPT，无 rollback_failed 日志。
+3. test_revision_2_tombstone_conflict_rollback_fail：
+   墓碑冲突 + ROLLBACK 失败 → TX_FAILED。
+4. test_revision_2b_tombstone_conflict_rollback_ok_keeps_validation_failed：
+   墓碑冲突 + ROLLBACK 成功 → 保持 VALIDATION_FAILED。
+5. test_revision_3_assign_ids_fail_rollback_fail：
+   assign_ids 冲突 + ROLLBACK 失败 → TX_FAILED。
+6. test_revision_3b_assign_ids_fail_rollback_ok_keeps_validation_failed：
+   assign_ids 冲突 + ROLLBACK 成功 → 保持 VALIDATION_FAILED。
+7. test_revision_4_validate_final_state_fail_rollback_fail：
+   最终校验失败 + ROLLBACK 失败 → TX_FAILED。
+8. test_revision_4b_validate_final_state_fail_rollback_ok_keeps_validation_failed：
+   最终校验失败 + ROLLBACK 成功 → 保持 VALIDATION_FAILED。
+9. test_revision_5_unexpected_exception_rollback_fail：
+   事务开启后意外异常 + ROLLBACK 失败 → TX_FAILED，不被外层 ERROR 覆盖。
+10. test_revision_5b_unexpected_exception_rollback_ok_keeps_error：
+    意外异常 + ROLLBACK 成功 → 保持 ERROR。
+11. test_revision_6_corrupt_branch_rollback_fail_not_corrupt：
+    第二把锁数据损坏 + ROLLBACK 失败 → TX_FAILED，不再伪装 CORRUPT。
+
+五、差异说明
+- emotion.py：新增 _abort_tx；5 处提前返回改为统一调用；意外异常分支增加回滚失败
+  直接返回 TX_FAILED 的处理；原 CORRUPT+rollback_failed 返回值修正为 TX_FAILED。
+- tests/test_sqlite_store.py：WrapConn 增加 rollback_calls / commit_calls 计数；
+  新增 HookStore 辅助；新增 11 个修订回归测试。
+- 未改动 emotion_store.py、tests/test_emotion.py、设计档案与部署配置。
+
+六、状态
+修改已同步到 GitHub 仓库 phase2/ 与 reports/，等待 ChatGPT 复审。

@@ -89,13 +89,19 @@ class WrapConn:
         self._c = conn
         self.fail_commit = fail_commit
         self.fail_rollback = fail_rollback
+        self.rollback_calls = 0
+        self.commit_calls = 0
 
     def execute(self, sql, *a, **k):
         u = sql.strip().upper()
-        if u == "COMMIT" and self.fail_commit:
-            raise sqlite3.OperationalError("injected commit failure")
-        if u == "ROLLBACK" and self.fail_rollback:
-            raise sqlite3.OperationalError("injected rollback failure")
+        if u == "COMMIT":
+            self.commit_calls += 1
+            if self.fail_commit:
+                raise sqlite3.OperationalError("injected commit failure")
+        if u == "ROLLBACK":
+            self.rollback_calls += 1
+            if self.fail_rollback:
+                raise sqlite3.OperationalError("injected rollback failure")
         return self._c.execute(sql, *a, **k)
 
     def close(self):
@@ -324,3 +330,175 @@ def test_now_fn_exception_returns_error_not_raise(db):
                                   now_fn=bad_now, monotonic_fn=lambda: 0.0)
     assert r["status"] == "ERROR"
     assert any(l.get("event") == "unexpected_exception" for l in LOGS)
+
+
+# ----------------------------------------------------------------------
+# 阶段 2 小范围修订：所有提前返回/异常路径的 ROLLBACK 失败统一 TX_FAILED
+# ----------------------------------------------------------------------
+class HookStore(ES.SQLiteEmotionStore):
+    """真实 SQLite 连接；仅在第 N 次读取某 key 时替换返回值，用于构造第二把锁数据。"""
+
+    def __init__(self, db, conn=None, hook=None):
+        super().__init__(db, conn=conn)
+        self.hook = hook
+        self.reads = {}
+
+    def get(self, k):
+        v = super().get(k)
+        self.reads[k] = self.reads.get(k, 0) + 1
+        if self.hook is not None:
+            return self.hook(k, v, self.reads[k])
+        return v
+
+
+def make_store(db, hook=None, fail_rollback=False):
+    con = sqlite3.connect(db, isolation_level=None)
+    wc = WrapConn(con, fail_rollback=fail_rollback)
+    return HookStore(db, conn=wc, hook=hook), con, wc
+
+
+def _rb_logs():
+    return [l for l in LOGS if l.get("event") == "rollback_failed"]
+
+
+def test_revision_1_second_lock_timestamp_fail_rollback_fail(db):
+    put_state(db, emotions=json.dumps([em()], ensure_ascii=False),
+              emotion_tombstones="[]", emotion_seq="1")
+    bad = json.dumps([em(last_ts=NOW + 400)], ensure_ascii=False)
+
+    def hook(k, v, n):
+        return bad if (k == "emotions" and n == 2) else v
+
+    store, con, wc = make_store(db, hook, fail_rollback=True)
+    r = run_store(store, [], msg_key="m1")
+    assert r == {"status": "TX_FAILED", "rollback_failed": True}
+    assert len(_rb_logs()) == 1 and wc.rollback_calls == 1
+    assert any(l.get("event") == "corrupt" for l in LOGS)
+    con.close()
+
+
+def test_revision_1b_timestamp_fail_rollback_ok_keeps_corrupt(db):
+    put_state(db, emotions=json.dumps([em()], ensure_ascii=False),
+              emotion_tombstones="[]", emotion_seq="1")
+    bad = json.dumps([em(last_ts=NOW + 400)], ensure_ascii=False)
+    store, con, wc = make_store(db, lambda k, v, n: bad if (k == "emotions" and n == 2) else v,
+                                fail_rollback=False)
+    r = run_store(store, [], msg_key="m1")
+    assert r == {"status": "CORRUPT"}
+    assert _rb_logs() == [] and wc.rollback_calls == 1
+    con.close()
+
+
+def test_revision_2_tombstone_conflict_rollback_fail(db):
+    put_state(db, emotions="[]", emotion_tombstones="[]", emotion_seq="5")
+    dup = json.dumps([{"id": "evt_0005", "kind": "joy", "message_keys": ["a"],
+                       "cause_sig": "c", "cleared_ts": NOW - 10},
+                      {"id": "evt_0005", "kind": "joy", "message_keys": ["b"],
+                       "cause_sig": "c", "cleared_ts": NOW - 20}], ensure_ascii=False)
+
+    def hook(k, v, n):
+        return dup if (k == "emotion_tombstones" and n == 2) else v
+
+    store, con, wc = make_store(db, hook, fail_rollback=True)
+    r = run_store(store, [], msg_key="m1")
+    assert r == {"status": "TX_FAILED", "rollback_failed": True}
+    assert len(_rb_logs()) == 1 and wc.rollback_calls == 1
+    assert any(l.get("reason") == "tomb_duplicate_id_conflict" for l in LOGS)
+    con.close()
+
+
+def test_revision_2b_tombstone_conflict_rollback_ok_keeps_validation_failed(db):
+    put_state(db, emotions="[]", emotion_tombstones="[]", emotion_seq="5")
+    dup = json.dumps([{"id": "evt_0005", "kind": "joy", "message_keys": ["a"],
+                       "cause_sig": "c", "cleared_ts": NOW - 10},
+                      {"id": "evt_0005", "kind": "joy", "message_keys": ["b"],
+                       "cause_sig": "c", "cleared_ts": NOW - 20}], ensure_ascii=False)
+    store, con, wc = make_store(db, lambda k, v, n: dup if (k == "emotion_tombstones" and n == 2) else v)
+    r = run_store(store, [], msg_key="m1")
+    assert r == {"status": "VALIDATION_FAILED"}
+    assert _rb_logs() == [] and wc.rollback_calls == 1
+    con.close()
+
+
+def test_revision_3_assign_ids_fail_rollback_fail(db):
+    put_state(db, emotions=json.dumps([em(id="evt_0005")], ensure_ascii=False),
+              emotion_tombstones="[]", emotion_seq="5")
+    store, con, wc = make_store(db, None, fail_rollback=True)
+    r = run_store(store, [add_new("冲突")], msg_key="m1")
+    assert r == {"status": "TX_FAILED", "rollback_failed": True}
+    assert len(_rb_logs()) == 1 and wc.rollback_calls == 1
+    con.close()
+
+
+def test_revision_3b_assign_ids_fail_rollback_ok_keeps_validation_failed(db):
+    put_state(db, emotions=json.dumps([em(id="evt_0005")], ensure_ascii=False),
+              emotion_tombstones="[]", emotion_seq="5")
+    store, con, wc = make_store(db, None)
+    r = run_store(store, [add_new("冲突")], msg_key="m1")
+    assert r == {"status": "VALIDATION_FAILED"}
+    assert _rb_logs() == [] and wc.rollback_calls == 1
+    con.close()
+
+
+def test_revision_4_validate_final_state_fail_rollback_fail(db, monkeypatch):
+    put_state(db, emotions="[]", emotion_tombstones="[]", emotion_seq="0")
+    orig = E.validate_final_state
+    monkeypatch.setattr(E, "validate_final_state", lambda *a, **k: False)
+    store, con, wc = make_store(db, None, fail_rollback=True)
+    r = run_store(store, [add_new("x")], msg_key="m1")
+    assert r == {"status": "TX_FAILED", "rollback_failed": True}
+    assert len(_rb_logs()) == 1 and wc.rollback_calls == 1
+    monkeypatch.setattr(E, "validate_final_state", orig)
+    con.close()
+
+
+def test_revision_4b_validate_final_state_fail_rollback_ok_keeps_validation_failed(db, monkeypatch):
+    put_state(db, emotions="[]", emotion_tombstones="[]", emotion_seq="0")
+    orig = E.validate_final_state
+    monkeypatch.setattr(E, "validate_final_state", lambda *a, **k: False)
+    store, con, wc = make_store(db, None)
+    r = run_store(store, [add_new("x")], msg_key="m1")
+    assert r == {"status": "VALIDATION_FAILED"}
+    assert _rb_logs() == [] and wc.rollback_calls == 1
+    monkeypatch.setattr(E, "validate_final_state", orig)
+    con.close()
+
+
+def test_revision_5_unexpected_exception_rollback_fail(db, monkeypatch):
+    put_state(db, emotions="[]", emotion_tombstones="[]", emotion_seq="0")
+    def boom(*a, **k):
+        raise RuntimeError("injected unexpected")
+    monkeypatch.setattr(E, "merge_actions", boom)
+    store, con, wc = make_store(db, None, fail_rollback=True)
+    r = run_store(store, [add_new("x")], msg_key="m1")
+    assert r == {"status": "TX_FAILED", "rollback_failed": True}
+    assert len(_rb_logs()) == 1 and wc.rollback_calls == 1
+    assert not any(l.get("event") == "unexpected_exception" and "status" in l for l in LOGS)
+    assert any(l.get("event") == "unexpected_exception" for l in LOGS)
+    con.close()
+
+
+def test_revision_5b_unexpected_exception_rollback_ok_keeps_error(db, monkeypatch):
+    put_state(db, emotions="[]", emotion_tombstones="[]", emotion_seq="0")
+    def boom(*a, **k):
+        raise RuntimeError("injected unexpected")
+    monkeypatch.setattr(E, "merge_actions", boom)
+    store, con, wc = make_store(db, None)
+    r = run_store(store, [add_new("x")], msg_key="m1")
+    assert r == {"status": "ERROR"}
+    assert _rb_logs() == [] and wc.rollback_calls == 1
+    con.close()
+
+
+def test_revision_6_corrupt_branch_rollback_fail_not_corrupt(db):
+    put_state(db, emotions=json.dumps([em()], ensure_ascii=False),
+              emotion_tombstones="[]", emotion_seq="1")
+
+    def hook(k, v, n):
+        return "not-json" if (k == "emotions" and n == 2) else v
+
+    store, con, wc = make_store(db, hook, fail_rollback=True)
+    r = run_store(store, [], msg_key="m1")
+    assert r == {"status": "TX_FAILED", "rollback_failed": True}
+    assert len(_rb_logs()) == 1 and wc.rollback_calls == 1
+    con.close()

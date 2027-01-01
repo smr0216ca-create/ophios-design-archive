@@ -737,6 +737,16 @@ def _rollback_store(store):
         return False
 
 
+def _abort_tx(store, tx_open, status):
+    """统一处理事务开启后的提前返回：
+    回滚成功保持原业务状态；回滚失败一律 TX_FAILED + rollback_failed=True。"""
+    if not tx_open:
+        return {"status": status}
+    if not _rollback_store(store):
+        return {"status": "TX_FAILED", "rollback_failed": True}
+    return {"status": status}
+
+
 def update_emotions(msg_key, model_caller, state_get=None, persist=None, lock=None,
                     now_fn=time.time, monotonic_fn=time.monotonic, store=None):
     """入口编排。
@@ -787,14 +797,10 @@ def update_emotions(msg_key, model_caller, state_get=None, persist=None, lock=No
                 ne = normalize_state_list(parse_state_list(getter("emotions"), "emotions"))
                 nt = normalize_state_list(parse_state_list(getter("emotion_tombstones"), "tombstones"))
                 if not ne["ok"] or not nt["ok"]:
-                    if tx_open and not _rollback_store(store):
-                        return {"status": "CORRUPT", "rollback_failed": True}
-                    return {"status": "CORRUPT"}
+                    return _abort_tx(store, tx_open, "CORRUPT")
                 if validate_timestamp_window(ne["items"], nt["items"], now) is not None:
                     log_event("corrupt", reason="timestamp_window", stage="second_lock")
-                    if tx_open:
-                        _rollback_store(store)
-                    return {"status": "CORRUPT"}
+                    return _abort_tx(store, tx_open, "CORRUPT")
                 sseq = parse_seq_state(getter("emotion_seq"))
                 _, decayed, decay_tombs, zero_ids = build_view_full(ne["items"], nt["items"], now)
                 view = {"items": [e for e in decayed if e["id"] not in zero_ids],
@@ -814,22 +820,16 @@ def update_emotions(msg_key, model_caller, state_get=None, persist=None, lock=No
                 dropped = d0 + d1 + rejected
                 final_tombs, conflict = merge_tombstones(view["tombstones"], decay_tombs, tomb_act, now)
                 if conflict:
-                    if tx_open:
-                        _rollback_store(store)
-                    return {"status": "VALIDATION_FAILED"}
+                    return _abort_tx(store, tx_open, "VALIDATION_FAILED")
                 prev_ids = ({e["id"] for e in ne["items"]} | {t["id"] for t in nt["items"]}
                             | {t["id"] for t in view["tombstones"]})
                 res = assign_ids(items2, pending, final_tombs, prev_ids, sseq)
                 if res is None:
-                    if tx_open:
-                        _rollback_store(store)
-                    return {"status": "VALIDATION_FAILED"}
+                    return _abort_tx(store, tx_open, "VALIDATION_FAILED")
                 final_items, final_seq, new_ids = res
                 if not validate_final_state(final_items, final_tombs, final_seq, sseq,
                                             len(new_ids), new_ids, prev_ids):
-                    if tx_open:
-                        _rollback_store(store)
-                    return {"status": "VALIDATION_FAILED"}
+                    return _abort_tx(store, tx_open, "VALIDATION_FAILED")
                 if store_mode:
                     try:
                         store.write(final_items, final_tombs, final_seq)
@@ -851,7 +851,9 @@ def update_emotions(msg_key, model_caller, state_get=None, persist=None, lock=No
                 return {"status": model_state}
             except Exception:
                 if tx_open:
-                    _rollback_store(store)
+                    if not _rollback_store(store):
+                        log_event("unexpected_exception")
+                        return {"status": "TX_FAILED", "rollback_failed": True}
                 raise
     except Exception:
         log_event("unexpected_exception")

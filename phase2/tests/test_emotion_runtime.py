@@ -359,6 +359,8 @@ def test_local_http_provider_end_to_end_without_vendor_sdk(tmp_path):
     import json
     import threading
 
+    handled = threading.Event()
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
@@ -373,6 +375,7 @@ def test_local_http_provider_end_to_end_without_vendor_sdk(tmp_path):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            handled.set()
 
         def log_message(self, *args):
             pass
@@ -401,6 +404,7 @@ def test_local_http_provider_end_to_end_without_vendor_sdk(tmp_path):
         )
         actions = caller({"text": "local test"})
         assert actions == [{"type": "noop"}]
+        assert handled.is_set()
         # 20 + 32 + 8 reserved, then reconciled to actual 7 + 3.
         assert ledger.used_tokens("2027-01-02") == 10
     finally:
@@ -412,12 +416,13 @@ def test_local_http_provider_end_to_end_without_vendor_sdk(tmp_path):
 def test_real_http_request_blocked_forever_is_killed_by_parent_timeout():
     """真实 HTTP socket read 阻塞；父进程必须终止发起请求的子进程。"""
     import http.server
-    import threading
 
     release = threading.Event()
+    entered = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            entered.set()
             release.wait(10)
             try:
                 self.send_response(200)
@@ -438,12 +443,25 @@ def test_real_http_request_blocked_forever_is_killed_by_parent_timeout():
         "import urllib.request\n"
         "urllib.request.urlopen(" + repr(url) + ")"
     )
+    spawned = []
+
+    def capturing_popen(*args, **kwargs):
+        proc = subprocess.Popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
     started = time.monotonic()
     try:
         with pytest.raises(ChildTimeout, match="hard_timeout"):
             run_child([sys.executable, "-c", script], {"request": "blocked"},
-                      timeout=0.35)
-        assert time.monotonic() - started < 3
+                      timeout=0.35, popen_factory=capturing_popen)
+        elapsed = time.monotonic() - started
+        assert entered.is_set(), "child never reached the blocking HTTP handler"
+        assert elapsed >= 0.30, "child exited before hard timeout instead of blocking on HTTP"
+        assert elapsed < 3
+        assert len(spawned) == 1
+        assert spawned[0].poll() is not None, "child process was not reaped"
+        assert spawned[0].returncode not in (None, 0), "child was not terminated by parent"
     finally:
         release.set()
         server.shutdown()

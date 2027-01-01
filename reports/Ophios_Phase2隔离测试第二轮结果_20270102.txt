@@ -1,0 +1,87 @@
+Ophios（玄逸）Phase 2 隔离测试第二轮结果
+日期：2027-01-02
+性质：隔离环境测试执行记录与结果报告；不构成生产接入、生产模型启用或部署验证
+
+一、执行对象与边界
+- 实施分支：impl/phase2-chat-integration-isolated-20270102
+- 执行起点 commit：00baf621e611fcefb60009a318d29beabd6d6af0
+  （已拉取远端并核对 SHA 完全一致）
+- main：b1fbaee68f6c0e21dee41a4741fee9977aec858a，未修改
+- 冻结基线 commit：11270ca5176f5d253fe544ed3ae382dd97b94444
+- 冻结 tag：phase2-stage2-approved-20270102，未移动
+- 未修改 phase2/emotion.py、phase2/emotion_store.py 及冻结测试文件
+- 未读取或操作线上服务器、线上数据库
+- 未启用真实模型供应商，未接生产聊天入口，未部署、未重启服务
+
+二、完整测试执行
+执行环境：Linux，Python 3.12.11，pytest 9.2.0
+执行命令：
+  cd phase2 && python -m pytest -q tests
+
+结果：
+  205 passed, 5 skipped
+
+跳过项（均为既有阶段1/阶段2授权的环境边界，不是本轮新增测试）：
+- T62 部署前运维只读检查/暂停流程：无线上数据库访问权限，未执行
+- T63 管理员备份文件逐字节留档：不接触线上数据，未执行
+- T64 迁移中途失败人工流程：未获迁移授权，未执行
+- T65 未授权不迁移流程检查：不执行任何迁移，未执行
+- T74 永久阻塞真实底层 HTTP 客户端与 60 秒实测：未启用模型调用，未执行
+
+三、本轮新增四项测试执行结果
+四项均被 pytest 实际收集并执行，单独执行结果为 4 passed、20 deselected：
+1) tests/test_emotion_runtime.py::test_local_http_provider_end_to_end_without_vendor_sdk
+   PASSED
+   - 验证本地 mock HTTP 服务收到实际 POST 请求（handled 事件断言）
+   - 验证预算预扣 20+32+8=60 后，按返回 usage（7+3=10）结算
+   - 验证动作结果返回、无真实供应商 SDK
+2) tests/test_emotion_runtime.py::test_real_http_request_blocked_forever_is_killed_by_parent_timeout
+   PASSED
+   - 验证子进程实际发起 HTTP GET 并进入服务器阻塞 handler（entered 事件）
+   - 验证耗时达到硬超时窗口（>=0.30 秒、<3 秒），不是提前异常退出
+   - 验证 Popen 捕获到且仅捕获 1 个子进程，超时后进程已回收（poll 非空），
+     退出码非 0，证明父进程确实终止了阻塞中的子进程
+   - 注意：本测试使用 0.35 秒测试超时，验证的是隔离实现中的子进程硬超时
+     机制；不能替代 T74 的 60 秒真实底层客户端永久阻塞验证
+3) tests/test_emotion_runtime.py::test_child_crash_after_reservation_keeps_budget_unknown
+   PASSED
+   - 子进程在预扣后以非零状态退出（SystemExit 9）
+   - 验证异常为 child_nonzero_exit，且用量未知时不退款，原预扣 10+20+5=35 全额占用
+4) tests/test_emotion_runtime.py::test_worker_recovers_after_task_exception_and_releases_dedupe
+   PASSED
+   - 模拟首个任务抛 RuntimeError
+   - 验证后续任务 msg_good 继续完成，失败任务记录 task_failed/worker_exception
+   - 验证失败任务去重状态释放，同 msg_key 可再次入队
+
+四、测试严格性复核与假阳性检查
+- 未发现本轮四项测试被跳过、未收集或异常被吞掉的情况。
+- 复核时发现原“真实 HTTP 阻塞”测试断言不足：未确认服务器 handler 确实收到
+  请求，也未确认子进程被父进程终止并回收，存在仅凭超时异常通过的风险。
+- 已在该实施分支的测试文件中强化断言（仅测试代码变更）：
+  - 本地 HTTP 端到端增加 handled 事件，确认 mock 服务确实处理了请求；
+  - 真实 HTTP 阻塞增加 entered 事件，确认请求卡在 HTTP handler 等待阶段；
+  - 记录并断言 Popen 子进程数量、poll 已回收、returncode 非 0；
+  - 断言实际耗时覆盖硬超时窗口。
+- 强化后重新运行完整测试，结果仍为 205 passed, 5 skipped；新增四项单跑通过。
+- 其余隔离测试未发现明显假阳性；正常测试覆盖预算并发、幂等/跨日、队列满、
+  严格 source、stdout/stderr 上限、阶段2真实入口事务顺序与连接关闭等。
+
+五、失败修复记录
+- 本轮完整测试首次执行即通过，无实现代码失败。
+- 按严格性复核补充了上述测试断言，避免“阻塞测试”因其他错误提前退出而假阳性。
+- 修改范围：仅 phase2/tests/test_emotion_runtime.py（+21/-3 行区域），未修改
+  生产实现代码与冻结文件。
+
+六、最终提交与仍存在的问题
+- 最终 commit SHA：以本报告提交后的分支 HEAD 为准，见任务完成回复。
+- 仍未解决：
+  1) T74 真实底层 HTTP 客户端永久阻塞/60 秒硬超时实测仍为 SKIPPED，不得宣称
+     生产硬超时验证通过。
+  2) 真实供应商、模型、Tokenizer 与完整 usage 口径尚未接入与验证。
+  3) 50,000 Token/自然日生产硬上限仅由测试计数器与隔离账本验证，不能视为
+     生产供应商侧 Token 硬上限已验证。
+  4) 每日预算重置时区仍待用户确认（未擅自采用 Asia/Shanghai）。
+  5) 生产 server.py / QQ bridge.py 真实入口尚未只读核对与挂接。
+  6) 线上数据库状态、seq 初始化、真实部署/重启/灰度均未授权、未执行。
+- 结论：本轮新增四项隔离测试已真实执行并通过，隔离回归为 205 passed/5 skipped；
+  生产接入与真实模型验证仍保持关闭，边界未变。

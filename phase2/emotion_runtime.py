@@ -35,7 +35,7 @@ class ModelCallError(EmotionRuntimeError):
     pass
 
 
-class ChildTimeout(ModelCallError):
+class ChildTimeout(TimeoutError):
     pass
 
 
@@ -194,6 +194,7 @@ def run_child(command, request_obj, *, timeout=60.0,
     # Popen 成功返回这一刻才开始 60 秒硬超时计时。
     deadline = time.monotonic() + timeout
     output = {"stdout": bytearray(), "stderr": bytearray()}
+    byte_counts = {"stdout": 0, "stderr": 0}
     exceeded = threading.Event()
     writer_failed = threading.Event()
 
@@ -203,7 +204,8 @@ def run_child(command, request_obj, *, timeout=60.0,
                 chunk = stream.read(4096)
                 if not chunk:
                     return
-                if len(output[name]) + len(chunk) > limit:
+                byte_counts[name] += len(chunk)
+                if byte_counts[name] > limit:
                     exceeded.set()
                     return
                 if name == "stdout":

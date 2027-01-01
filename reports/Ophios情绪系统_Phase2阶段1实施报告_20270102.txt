@@ -1,0 +1,212 @@
+Ophios（玄逸）Phase 2 情绪系统 · 阶段 1 实施报告
+日期：2027-01-02
+范围：纯函数实现 + T1–T156 测试；未接入任何聊天入口，未启用同步情绪调用，未修改线上数据库/表结构/主提示词，未部署。
+
+一、实际修改的文件
+- 新增 ophios_phase2_stage1/emotion.py（纯函数模块 + 可注入编排；不导入 server.py、不连接数据库）
+- 新增 ophios_phase2_stage1/tests/test_emotion.py（T1–T156 验收测试）
+- 新增 本报告（Ophios情绪系统_Phase2阶段1实施报告_20270102.txt）
+没有修改任何既有源码文件。
+
+二、核心实现
+常量：DECAY_PERIOD_SEC=21600, DECAY_STEP=1, DECAY_RULE_ID="decay_v1", CLOCK_SKEW=300, HARD_TIMEOUT_SEC=60, BUDGET_SEC=60, ACTIVE_MAX=32, TOMBSTONE_WIN=2592000, RECENT_CAP=3, EV_CAP=3。
+结构与解析：strict_loads, parse_state_list, normalize_state_list, parse_seq_state。
+校验：validate_emotion（17 字段，status 先判 str，防不可哈希 TypeError）、validate_tombstone（5 字段，message_keys 排序）、validate_timestamp_window、validate_model_action、validate_final_state。
+时间/衰减：apply_time_decay（elapsed<=0 原样返回；整档推进；归零标记）、build_view_full、clean_tombs_sorted、derive_cause_sig、mk_tomb。
+动作：sanitize_actions、deterministic_group_actions（clear>soften>strengthen，高优先级被拒不回退）、new_candidate_dedup（独立 dropped）、merge_actions、merge_tombstones（同 ID 冲突不合并、不提交）。
+ID/seq：assign_ids（只拒旧 seq 不可用且有 NEW、ID 冲突、格式非法，显式返回 new_ids）、calculate_final_seq。
+诊断/日志：diag、aggregate_diag（(reason,target_id,op,category) 全字段排序 + count）、log_actions 仅输出 5 个白名单键。
+模型适配：model_call_adapter（仅 isinstance 白名单 TimeoutError/socket.timeout/requests.exceptions.Timeout → HardTimeoutError，其余原样上抛）。
+编排：read_snapshot、update_emotions。读写通过注入的 state_get 与 persist，不绑定真实数据库；状态区分 OK/STALE/MODEL_FAILED/CALL_TIMEOUT/CALL_BUDGET_EXCEEDED/CORRUPT/VALIDATION_FAILED/TX_FAILED/ERROR。persist 抛错返回 TX_FAILED 并记 tx_failed 日志（按冻结状态枚举区分；伪代码外层曾统一写 ERROR，此处以状态枚举为准，已在差异中列出）。
+阶段 1 未实现：persist_emotions_tx 的真实 SQLite 实现、read_snapshot 的 db 绑定、真实模型调用与提示词、任何入口挂接。
+
+三、测试命令与实际结果
+命令：cd ophios_phase2_stage1 && python3 -m pytest -q tests/test_emotion.py
+结果：155 passed, 6 skipped, 0 failed（0.40s）
+收集用例：161 条 = 156 个编号用例 + 参数化展开多出的 5 条（T36 2 条、T156 5 条）
+通过 155、失败 0、跳过 6。
+跳过项（如实登记，未伪装通过）：
+- T62–T65：部署前只读检查/迁移备份/迁移失败/未授权不迁移，属管理员运维流程；阶段 1 未接触线上库。
+- T74：真实底层 HTTP 客户端永久阻塞 60 秒实测；阶段 1 不启用模型调用。
+- T128：真实 persist_emotions_tx 的 ROLLBACK 失败注入；事务实现属阶段 2。
+
+四、T1–T156 逐项结果
+T1: PASS (1 条)
+T2: PASS (1 条)
+T3: PASS (1 条)
+T4: PASS (1 条)
+T5: PASS (1 条)
+T6: PASS (1 条)
+T7: PASS (1 条)
+T8: PASS (1 条)
+T9: PASS (1 条)
+T10: PASS (1 条)
+T11: PASS (1 条)
+T12: PASS (1 条)
+T13: PASS (1 条)
+T14: PASS (1 条)
+T15: PASS (1 条)
+T16: PASS (1 条)
+T17: PASS (1 条)
+T18: PASS (1 条)
+T19: PASS (1 条)
+T20: PASS (1 条)
+T21: PASS (1 条)
+T22: PASS (1 条)
+T23: PASS (1 条)
+T24: PASS (1 条)
+T25: PASS (1 条)
+T26: PASS (1 条)
+T27: PASS (1 条)
+T28: PASS (1 条)
+T29: PASS (1 条)
+T30: PASS (1 条)
+T31: PASS (1 条)
+T32: PASS (1 条)
+T33: PASS (1 条)
+T34: PASS (1 条)
+T35: PASS (1 条)
+T36: PASS (2 条，含参数化)
+T37: PASS (1 条)
+T38: PASS (1 条)
+T39: PASS (1 条)
+T40: PASS (1 条)
+T41: PASS (1 条)
+T42: PASS (1 条)
+T43: PASS (1 条)
+T44: PASS (1 条)
+T45: PASS (1 条)
+T46: PASS (1 条)
+T47: PASS (1 条)
+T48: PASS (1 条)
+T49: PASS (1 条)
+T50: PASS (1 条)
+T51: PASS (1 条)
+T52: PASS (1 条)
+T53: PASS (1 条)
+T54: PASS (1 条)
+T55: PASS (1 条)
+T56: PASS (1 条)
+T57: PASS (1 条)
+T58: PASS (1 条)
+T59: PASS (1 条)
+T60: PASS (1 条)
+T61: PASS (1 条)
+T62: SKIP (1 条)
+T63: SKIP (1 条)
+T64: SKIP (1 条)
+T65: SKIP (1 条)
+T66: PASS (1 条)
+T67: PASS (1 条)
+T68: PASS (1 条)
+T69: PASS (1 条)
+T70: PASS (1 条)
+T71: PASS (1 条)
+T72: PASS (1 条)
+T73: PASS (1 条)
+T74: SKIP (1 条)
+T75: PASS (1 条)
+T76: PASS (1 条)
+T77: PASS (1 条)
+T78: PASS (1 条)
+T79: PASS (1 条)
+T80: PASS (1 条)
+T81: PASS (1 条)
+T82: PASS (1 条)
+T83: PASS (1 条)
+T84: PASS (1 条)
+T85: PASS (1 条)
+T86: PASS (1 条)
+T87: PASS (1 条)
+T88: PASS (1 条)
+T89: PASS (1 条)
+T90: PASS (1 条)
+T91: PASS (1 条)
+T92: PASS (1 条)
+T93: PASS (1 条)
+T94: PASS (1 条)
+T95: PASS (1 条)
+T96: PASS (1 条)
+T97: PASS (1 条)
+T98: PASS (1 条)
+T99: PASS (1 条)
+T100: PASS (1 条)
+T101: PASS (1 条)
+T102: PASS (1 条)
+T103: PASS (1 条)
+T104: PASS (1 条)
+T105: PASS (1 条)
+T106: PASS (1 条)
+T107: PASS (1 条)
+T108: PASS (1 条)
+T109: PASS (1 条)
+T110: PASS (1 条)
+T111: PASS (1 条)
+T112: PASS (1 条)
+T113: PASS (1 条)
+T114: PASS (1 条)
+T115: PASS (1 条)
+T116: PASS (1 条)
+T117: PASS (1 条)
+T118: PASS (1 条)
+T119: PASS (1 条)
+T120: PASS (1 条)
+T121: PASS (1 条)
+T122: PASS (1 条)
+T123: PASS (1 条)
+T124: PASS (1 条)
+T125: PASS (1 条)
+T126: PASS (1 条)
+T127: PASS (1 条)
+T128: SKIP (1 条)
+T129: PASS (1 条)
+T130: PASS (1 条)
+T131: PASS (1 条)
+T132: PASS (1 条)
+T133: PASS (1 条)
+T134: PASS (1 条)
+T135: PASS (1 条)
+T136: PASS (1 条)
+T137: PASS (1 条)
+T138: PASS (1 条)
+T139: PASS (1 条)
+T140: PASS (1 条)
+T141: PASS (1 条)
+T142: PASS (1 条)
+T143: PASS (1 条)
+T144: PASS (1 条)
+T145: PASS (1 条)
+T146: PASS (1 条)
+T147: PASS (1 条)
+T148: PASS (1 条)
+T149: PASS (1 条)
+T150: PASS (1 条)
+T151: PASS (1 条)
+T152: PASS (1 条)
+T153: PASS (1 条)
+T154: PASS (1 条)
+T155: PASS (1 条)
+T156: PASS (5 条，含参数化)
+
+
+五、未解决问题与风险
+1. T62–T65、T74、T128 尚未执行，分别依赖管理员只读查询/运维流程、真实模型客户端、阶段 2 数据库事务实现。
+2. 真实 SQLite persist_emotions_tx、进程锁和两把锁读库绑定未实现（阶段 2）。
+3. 模型调用适配层仅完成异常归一；底层是否支持真正总硬超时仍未接入验证。
+4. Popen 方案边界按此前结论保留：60 秒自 Popen 返回后开始，fork/exec 不在保证范围，不宣称生产级总硬超时成立。
+5. T34 的第二把锁并发改动用测试桩注入第二把锁的读取内容实现；真实 SQLite 并发留阶段 2。
+6. persist 异常返回 TX_FAILED（按状态枚举），与第十八轮伪代码「外层统一 ERROR」存在表述差异，需你确认取枚举还是伪代码。
+7. 测试仅在内存假存储上验证事务回滚语义，未触碰真实数据库。
+
+六、与第十九轮冻结设计的差异
+- 新增了可注入参数 state_get / persist / lock / now_fn / monotonic_fn（为阶段 1 不依赖数据库与真实时钟；默认锁 EMOTION_LOCK）。冻结函数语义不变。
+- update_emotions 对 persist 异常返回 TX_FAILED（冻结状态枚举包含 TX_FAILED；伪代码外层 catch 写 ERROR）。
+- read_snapshot 返回值额外带 e_meta/t_meta 用于三态断言，不改变原字段。
+- 其余函数签名、字段、常量、校验、动作优先级、墓碑规则、ID/seq 规则、诊断与日志投影均按冻结设计实现。
+
+七、声明
+- 未接入 /api/chat、QQ、光遇、主动消息或任何其他入口。
+- 未启用情绪调用；未修改主聊天调用链。
+- 未修改线上数据库、数据库表结构或主提示词。
+- 未部署、未上线。
+- 阶段 1 完成，暂停等待审查与下一步授权。

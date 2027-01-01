@@ -1,0 +1,405 @@
+Ophios（玄逸）情绪系统 · 第十二轮设计修订稿（纯设计，未实施）
+======================================================================
+日期：2027-01-01
+状态声明：本稿为【设计完成】，代码未修改、未测试、未上线。Phase 2 情绪系统未授权实施。
+本轮范围：只审查并修复第十一轮遗留的「活动情绪与墓碑快照不一致」问题，明确并发情况下墓碑去重的真实保证边界；不重新设计整套系统，不新增数据库表、全局消息表、event_key、重试队列、额外持久化机制，也不引入多进程锁/分布式锁。
+区分【已核实源码】与【新增设计】；不虚构现有函数/字段/能力。
+
+授权边界（不变）
+- 已批准：Phase 0（备份基线）、Phase 1（SYSTEM + 人格样例）。
+- 未授权：Phase 2 情绪、Phase 3 自我画像、Phase 4 主动联系、Phase 5 其它入口。
+
+==============================================================
+〇、已核实源码前提
+==============================================================
+【已核实】
+- state 表：k TEXT PRIMARY KEY, v TEXT（server.py:87）；state_get/state_set 每次各开一条 sqlite 连接、独立提交（server.py:639–645）。
+- db() = sqlite3.connect(DB_PATH, timeout=10)，未设 isolation_level（server.py:75–78）；全文检索无显式 BEGIN / BEGIN IMMEDIATE；Python sqlite3 默认首条 DML 触发隐式事务，`with db()` 退出无异常 commit、异常 rollback。
+- 现有计数器（draw_edit_count 等，server.py:1623/1653/4276）为先读后写非原子写法，本方案不沿用。
+- maybe_extract 12 秒节流（server.py:625）；daemon 线程（memory.py:470/477）；proactive_loop 后台循环。
+- save_msg 返回 lastrowid；web 9142 / QQ 6920 / 光遇 8974。
+- 现有锁 2024/3768/4203；非阻塞 acquire 5172；impulses kv 6185。
+
+【新增设计（源码尚不存在）】
+- state key：emotions、emotion_tombstones、emotion_seq。
+- 结构：pending_new、cleared_records。
+- 函数：load_emotions_raw / load_tombstones_raw / load_seq_raw / read_snapshot / apply_time_decay / snapshot_is_stale / merge_actions / union_records / to_tombstone / merge_tombstones / seq_allows_new / persist_emotions_tx / write_state / parse_seq / sweep_emotions。
+- EMOTION_LOCK。
+- 已作废：init_seq_from_scan（扫描恢复水位不再采用，见第十一轮）。
+
+==============================================================
+一、第十一轮问题定位
+==============================================================
+第十一轮 update_emotions() 的实际读取顺序是：
+1. 第一把锁内：只读 emotions，生成 active 快照；
+2. 释放锁；
+3. 锁外：再单独读 tombstones（load_tombstones_raw），与 active 一起交给模型；
+4. 锁外调模型；
+5. 第二把锁内：重读 latest 并合并动作。
+
+问题（时间窗口）：
+- 第 2 步释放锁到第 3 步读墓碑之间，以及到第 4 步模型返回之前，另一个线程可能完成一次情绪清除并生成新墓碑。
+- 模型看到的 active 来自时刻 T1，tombstones 来自时刻 T2 或根本没有新墓碑；两者不是同一时刻的一致快照。
+- 模型可能因此对一个刚刚被清除（已进墓碑）的历史事件再次输出 NEW。
+- 第二把锁虽然重读了最新墓碑，但模型没有引用那条新墓碑，系统也没有足够信息判定这个 NEW 与该墓碑是同一事件，于是可能重复创建。
+
+结论：问题不在「读取语句的位置」，而在于「active 与 tombstones 是否在同一把锁、同一时刻读取」，以及「快照之后状态变了，这份基于旧快照产出的模型动作还要不要执行」。
+
+本轮修订分两层：
+- 第一层（一致性）：第一把锁内用同一连接一次读完 emotions + tombstones（同一 now 过滤过期），形成一致快照。
+- 第二层（过期判定）：第二把锁内做确定性 stale 检查；快照之后若发生语义变化，本轮模型动作整体作废（与第六轮「冲突丢弃旧动作、下轮重判」同一原则）。这样第十一轮描述的窗口被消除，而不是被忽略。
+
+==============================================================
+二、active / tombstones 一致快照方案
+==============================================================
+2.1 同一把锁、同一连接读取
+- 新增 read_snapshot(now)（新增设计）：在调用方已持 EMOTION_LOCK 的前提下，用一条 db() 连接、两个 SELECT，一次读出 emotions 与 emotion_tombstones 原始文本。
+- 为什么必须同一把锁：本进程内所有情绪写入都在 EMOTION_LOCK 第二把锁内以单事务提交，持锁读出的两个 key 必然属于同一提交点；若分开读（像第十一轮第 3 步那样在锁外读），中间可能插入完整的一次提交。
+- 为什么同一连接：避免两次 SELECT 落在两条连接、两个不同的读取时刻；一条连接内顺序读完，状态一致。
+- 边界：只保证本进程内（EMOTION_LOCK 保护）的线程并发；外部进程直接改 state 表不受保护（沿用第十一轮）。
+
+2.2 过期墓碑与 now
+- 整轮冻结一个 now = int(time.time())，扫描、衰减、过期过滤全部使用同一个 now。
+- 快照里的墓碑先按同一 now 过滤掉已过期项：expired(t, now) 定义为 (now - t["cleared_ts"]) >= TOMBSTONE_WIN。
+- 模型只看未过期墓碑；过期后的墓碑既不进快照，也不会被引用复活。
+- 第二把锁的 merge_tombstones 用同一个 now 做过期清理；因为 now 冻结，不会出现「读时未过期、写时已过期」的口径漂移。
+
+2.3 损坏与缺失
+沿用三态处理：
+- emotions 或 emotion_tombstones 任一 CORRUPT：本轮整体暂停——不调模型、不衰减、不写任何 key，保留损坏原值并记日志（与第十轮一致）。
+- MISSING：视为空列表（不写空；只有发生真实变化时才随事务写入）。
+- seq 的读取与判定不变（第二把锁内处理，见第十一轮 S1–S5 状态表）。
+
+2.4 是否需要快照版本号
+- 不新增持久化版本字段（不新增 state key、不加字段）。
+- 复用已有 rev（每条情绪语义变化递增）与墓碑 id 集合，在第二把锁推导出「快照是否过期」的判定，见第三节。这只是即时比较，不是持久化版本。
+
+2.5 快照数据结构（内存）
+  snapshot = {
+    status: OK,
+    emotions: [...],          # 未衰减的原始条目（含 rev）
+    snap_rev: {id: rev},      # 供第二把锁比对
+    tombstones: [...],        # 已按 now 过滤、未过期的墓碑
+    snap_tomb_ids: {id},      # 供第二把锁比对
+    now: 整数
+  }
+
+==============================================================
+三、模型判定期间发生并发更新怎么办
+==============================================================
+核心规则（本轮新增，确定性）：
+第二把锁内、执行任何模型动作之前，先做 snapshot_is_stale 检查：
+- 若快照之后发生了「语义变化」→ 本轮模型动作整体作废（dropped，原因 snapshot_stale），只保存时间衰减与墓碑过期清理。
+
+3.1 什么算「语义变化」（判定定义）
+在第二把锁、时间衰减之前，用 latest 的原始数据比较：
+  decay_ids = {被本轮时间衰减清零并移除的 id}
+  A. rev 变化：{id: rev}(latest 原始，剔除 decay_ids) 与 snap_rev（剔除 decay_ids）不一致
+     —— 覆盖：别的线程 raise / soften / clear / 新建（新 id） / 清除了某条活动情绪。
+  B. 新墓碑：latest 中未过期墓碑的 id 集合减去 snap_tomb_ids 非空
+     —— 覆盖：别的线程在快照之后清除了任何事件并写入墓碑（正常情况下必然同时引起 A 的活动列表变化，B 作兜底）。
+- 纯时间衰减（强度下降但不清零）不改 rev，不算语义变化。
+- 时间衰减刚好清零的条目（decay_ids）不算语义变化：模型对它做过的动作会因「目标不存在」被逐条丢弃，其余动作（如给别的情绪 NEW）仍有效。
+- 墓碑按时间过期（被 now 过滤掉）不算语义变化：模型引用过期墓碑时走「按 NEW 候选处理」，不复用旧 id。
+- 结论：只有另一个线程真的改了语义状态（rev 或新增墓碑），才判定 stale。
+
+3.2 为什么整体作废而不是逐条丢弃
+- 第十一轮的逐条 rev 校验只能拦住「指向已变化目标」的动作；
+- 但模型输出的 NEW 没有目标，rev 校验拦不住；它可能正是对刚刚被清除事件的重复。
+- 快照已过期时，模型整批判断的前提（active/tombstones）已不成立，逐条放行等于用旧上下文做新决定。
+- 因此：快照过期 → 整批作废；下一封消息到来时，按最新 emotions + 最新墓碑 + 最新对话重新判定（与第六轮「丢弃过期动作，下轮重判」同一取舍）。
+
+3.3 分情形讨论（本轮指令要求逐项）
+(1) 并发新增墓碑，但活动情绪没变化。
+     - 正常情况下不可能：新墓碑只来自「有活动情绪被清除」，清除会同时改活动列表 → 触发 A。
+     - 若确有此情形（例如外部写入），B 仍能命中 → stale → 作废。
+(2) 并发清除活动情绪并生成墓碑。
+     - 活动列表少了该 id → rev 映射不一致 → A 命中 → 整批作废；新墓碑不会被误判复活。
+(3) 同一 message_key 在并发操作中出现（两个线程处理同一条消息）。
+     - 两个线程都拿到相同快照；第二把锁的读取-合并-写入在同一把锁内串行。
+     - 先到者提交后改了状态（新增 id 或改了 rev）；后到者 stale 检查命中 → 整批作废，不产生第二条。
+     - 若两线程中有一个是衰减-only 且无写入，则互不影响。
+(4) 同一条消息确实包含两个不同的合理情绪事件。
+     - 同一批模型输出中允许多个 add_new：它们各自是 pending_new，互不视为同一 id，不受「msg_key 全局拦截」影响。
+     - 若模型分两次、在两条消息里提出，两次都在稳定状态下应用，各自新建，不合并。
+     - 不用 message_key 命中墓碑来一刀切阻止 NEW（见第四节）。
+
+3.4 代价与取舍
+- stale 命中时本轮新情绪不产生，代价是这一条消息的情绪可能延迟到下一封才被评估；这是安全侧（宁可晚一点，不可重复/污染）。
+- 不发生并发时（绝大多数情况）无额外行为变化。
+
+==============================================================
+四、第二把锁内的最终去重规则
+==============================================================
+4.1 动作校验（沿用第十一轮并补墓碑引用规则）
+按固定顺序执行（详见第六节 merge_actions）：
+- clear → soften → raise / add_existing → add_new/ref_tombstone，容量最后判。
+- 每个针对活动条目的动作：目标必须存在且 rev 与 snap_rev 一致，否则丢弃。
+- add_existing：目标存在、rev 一致、且 msg_key 不在该目标 recent_msgs 中 → 强化并追加 msg_key；命中 → 跳过（重复）。
+- clear / 归零：先复制完整条目进 acted_records，再移除。
+
+4.2 模型引用墓碑 id（ref_tombstone）
+模型可以在动作里返回 target_id = 某条未过期墓碑 id（只读引用，绝不把它当活动 id）：
+- T 在 latest 未过期墓碑中，且 msg_key ∈ T.message_keys
+  → 系统可确定：同一历史事件、同一消息重复 → 丢弃（跳过），不复活、不新建。
+- T 在 latest 墓碑中，但 msg_key ∉ T.message_keys
+  → 系统不能确定是同一事件（只是模型认为同主题）→ 按 add_new 候选处理（走容量与 pending_new），不复用 T 的 id。
+- T 不在 latest 墓碑中（已过期/不存在）
+  → 按 add_new 候选处理；旧 id 永不复用。
+
+4.3 模型没引用墓碑，但最新墓碑里有相同 message_key
+- 系统能看到的只有「msg_key 命中某条墓碑的 message_keys 有限列表（上限 3）」。
+- 但同一 message_key 可能同时承载「同一事件的重复」与「同一消息里另一个合理的新事件」——二者系统无法区分。
+- 因此规则：不拦截，按 add_new 候选处理；在 dropped 诊断里记一条 ambiguous_msgkey_hit（不改变行为）。
+- 不把「msg_key 命中任意墓碑」当作可靠去重（这是本轮明确拒绝的假捷径）。
+
+4.4 模型没引用墓碑、message_key 也没命中
+- 什么都无法确定 → 按 add_new 候选处理。
+- 不用 cause_sig 相似度/相同人物/关键词代替事件身份判断。
+
+4.5 是否必须新增 event_key / 全局消息表 / 更多持久化才可行
+- 不需要。本轮方案只用已有数据：rev 映射、墓碑 id 集合、墓碑 message_keys、快照比较，均为内存计算。
+- 同时必须承认：不做全局消息表，就无法区分「重复 NEW」与「同一消息里的另一个新事件」；本轮保留这个限制，不用机制去掩盖它。
+
+4.6 方案比较（本轮指令的 A–D）
+A. 第一把锁内同时读 active + tombstones 形成一致快照：采用。改动小、无新持久化，消除 T1/T2 错位。
+B. 第二把锁内按最新 tombstones 做最终校验：采用，且进一步升级为「快照过期就整批作废」；单个墓碑引用仍按 4.2 校验。
+C. 持锁调用模型：不采用。理由：
+   - 模型调用是网络 I/O，耗时不可控（秒级到超时）；EMOTION_LOCK 覆盖期间，其它情绪更新线程只能等锁或超时放弃；
+   - 主聊天链路中该调用若同步等待，会直接拉长回复延迟；
+   - 后台 daemon 线程（maybe_extract 类）被锁阻塞，会积压；
+   - 即使持锁，也只保证单进程；多进程/外部写入一样会变；
+   - 「持锁更安全」是直觉，不是事实：第十一轮的 rev 复核 + 本轮 stale 检查已能在锁外模型的前提下给出确定性结果，得不偿失。
+D. 接受残余窗口：本轮方案后，窗口已被两层检查（一致快照 + stale 判定）覆盖；残余的是「系统本质上无法确定」的情形（4.3/4.4），明确列为已知限制，不宣称严格去重。
+
+==============================================================
+五、修订后的 update_emotions() 完整伪代码
+==============================================================
+
+  def update_emotions(her_line, my_line, dialog_recent, msg_key):
+      now = int(time.time())                          # 整轮冻结时间
+
+      # ---- 第一把锁：同一连接、同一时刻读 emotions + tombstones ----
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion lock busy, skip"); return
+      try:
+          snap = read_snapshot(now=now)
+          if snap.status is CORRUPT:
+              log("emotions or tombstones corrupt; round skipped"); return
+          active_snap = snap.emotions                 # 未衰减
+          tomb_snap = snap.tombstones                 # 已按 now 过滤未过期
+          snap_rev = {e["id"]: e["rev"] for e in active_snap}
+          snap_tomb_ids = {t["id"] for t in tomb_snap}
+      finally:
+          EMOTION_LOCK.release()
+
+      # ---- 锁外：模型判定（输入为同一时刻的一致快照；可失败）----
+      acts = []; model_ok = False
+      try:
+          acts = model_decide_emotions(active_snap, tomb_snap, her_line, my_line, dialog_recent)
+          model_ok = isinstance(acts, list)
+      except Exception:
+          acts = []; model_ok = False
+
+      # ---- 第二把锁：重读 -> 衰减 -> stale 判定 -> 动作 -> 拼接清除 -> 墓碑 -> 同事务 ----
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion lock busy on save, skip"); return
+      try:
+          st_e, e0 = load_emotions_raw()
+          st_t, t0 = load_tombstones_raw()
+          st_s, base_seq = load_seq_raw()
+          if st_e is CORRUPT or st_t is CORRUPT:
+              return                                  # 任一损坏：整体暂停，不写任何 key
+
+          # 1) 时间衰减（基于 latest，冻结 now）
+          kept, decay_cleared = apply_time_decay(e0, now)
+          decay_ids = {r["id"] for r in decay_cleared}
+
+          # 2) 快照过期判定（只看语义变化）
+          stale = snapshot_is_stale(snap_rev, snap_tomb_ids, e0, t0, now, decay_ids)
+
+          # 3) 动作处理
+          allow_new = seq_allows_new(st_s, base_seq)
+          pending_new = []; acted_records = []; dropped = []
+          if model_ok and not stale:
+              kept, pending_new, acted_records, dropped = merge_actions(
+                  kept, [], snap_rev, unexpired(t0, now), acts, msg_key, now, allow_new)
+          elif model_ok and stale:
+              dropped.append({"reason": "snapshot_stale", "acts": acts})
+
+          # 4) 汇总完整清除记录（先复制后移除）
+          cleared_records = union_records(decay_cleared, acted_records)
+
+          # 5) 墓碑由完整记录生成，并按 now 清理过期
+          final_tomb = merge_tombstones(t0, cleared_records, now)
+
+          # 6) 同事务持久化（seq 状态决定写哪些 key；见第十一轮 persist_emotions_tx）
+          persist_emotions_tx(kept, final_tomb, pending_new,
+                              cleared_records, st_s, base_seq)
+      except Exception:
+          log("emotion persist failed, rolled back, main reply unaffected")
+      finally:
+          EMOTION_LOCK.release()
+
+  # 外层 try/except：任何失败都不阻断主聊天回复。
+
+  def read_snapshot(now):
+      # 单连接、单事务读两个 key（调用方已持 EMOTION_LOCK）
+      with db() as c:
+          re_ = c.execute("SELECT v FROM state WHERE k='emotions'").fetchone()
+          rt_ = c.execute("SELECT v FROM state WHERE k='emotion_tombstones'").fetchone()
+      if re_ is None: emo = []
+      else:
+          try: emo = json.loads(re_["v"])
+          except Exception: return Snapshot(status=CORRUPT)
+      if rt_ is None: tomb = []
+      else:
+          try: tomb = json.loads(rt_["v"])
+          except Exception: return Snapshot(status=CORRUPT)
+      return Snapshot(status=OK, emotions=emo,
+                      tombstones=[t for t in tomb if not expired(t, now)], now=now)
+
+  def snapshot_is_stale(snap_rev, snap_tomb_ids, e0, t0, now, decay_ids):
+      cur_rev = {e["id"]: e["rev"] for e in e0 if e["id"] not in decay_ids}
+      base_rev = {k: v for k, v in snap_rev.items() if k not in decay_ids}
+      if cur_rev != base_rev:
+          return True                                 # rev 变化 / 新增 / 被清除
+      cur_tomb_ids = {t["id"] for t in t0 if not expired(t, now)}
+      if cur_tomb_ids - snap_tomb_ids:
+          return True                                 # 快照之后出现新墓碑
+      return False
+
+==============================================================
+六、merge_actions() 需要修改的部分
+==============================================================
+
+签名（在第十一轮基础上调整参数）：
+  merge_actions(kept, pending_new, snap_rev, latest_tomb, acts, msg_key, now, allow_new)
+    -> (kept, pending_new, acted_records, dropped)
+  latest_tomb：第二把锁内按 now 过滤后的未过期墓碑（仅供墓碑引用校验与诊断）。
+
+处理流程（固定、与模型数组顺序无关）：
+  1) 动作归组：按 target_id 分组（add_new 每个自成一组）；组内冲突按
+     clear > soften > raise > add_existing > add_new 取舍；同目标重复相同动作只留一条。
+  2) 固定顺序执行：clear → soften → raise / add_existing → add_new（含 ref_tombstone 降级候选）；ACTIVE_MAX 在最后判。
+  3) 每个动作的校验与落点：
+
+  op == clear | soften | raise | add_existing:
+      目标必须在 kept 中且 kept[target].rev == snap_rev[target]，否则 dropped（cause=rev_mismatch / target_missing）。
+      add_existing：若 msg_key in kept[target].recent_msgs → dropped（cause=duplicate_msg）；
+                    否则 intensity+1 / raise_count+1 / rev+1，追加 msg_key（上限 3，淘汰最旧）。
+      clear 或使强度归零：先 deepcopy 完整条目进 acted_records（cleared_ts=now），再从 kept 移除。
+      其它语义变更：rev+1。
+
+  op == ref_tombstone (target_id = 墓碑 id T):
+      若 T in latest_tomb:
+          若 msg_key in T.message_keys → dropped（cause=tombstone_duplicate）  # 确定同一事件，跳过
+          否则 → 降级为 add_new 候选（不进原 T；原因记为 tomb_ref_not_hit）
+      否则（T 已过期/不存在） → 降级为 add_new 候选（原因 tomb_expired）
+
+  add_new 候选（含模型直接 add_new 与 ref_tombstone 降级）:
+      若 allow_new == False → dropped（cause=new_blocked_seq）
+      若 any(msg_key in t.message_keys for t in latest_tomb) → 仅记 diagnostic=ambiguous_msgkey_hit，不改变决定
+      若 len(kept) + len(pending_new) >= ACTIVE_MAX → dropped（cause=active_max）
+      否则构造 pending_new（id="__PENDING__"，rev=1，recent_msgs=[msg_key]），加入 pending_new
+
+  4) 所有 dropped 记原因，不影响主聊天回复。
+
+说明：stale 判定在调用 merge_actions 之前完成；stale 时不调用 merge_actions。
+
+==============================================================
+七、确定性保证与无法保证的事项
+==============================================================
+本轮确定性保证（在单进程、EMOTION_LOCK 保护下）：
+1. 模型看到的 active 与 tombstones 来自同一把锁下的同一次读取、同一 now（一致快照）。
+2. 若快照与第二把锁之间发生任何语义变化（rev 变化、新增活动条目、清除、新增墓碑），本轮模型动作整批作废；不会用旧快照做新决定。
+3. 动作执行顺序、冲突取舍、ACTIVE_MAX 判定与模型返回数组排列无关。
+4. 模型引用墓碑且 msg_key 命中其 message_keys → 确定同一事件 → 跳过。
+5. 模型引用墓碑但 msg_key 未命中 / 引用过期墓碑 → 不复活旧 id，按新候选处理。
+6. panic 路径：损坏、锁超时、模型失败、事务异常 → 不写脏数据，不阻断主回复。
+
+仍然无法保证（明确承认）：
+A. 「模型没引用墓碑、但 msg_key 命中某条墓碑」时，系统无法区分「重复事件」与「同一消息的另一个合理新事件」→ 按新事件放行，可能产生一条与历史话题相关的重复事件（概率低，需要后续以真实日志评估）。
+B. 「模型重复输出 NEW」且 msg_key 已不在任何事件的 recent_msgs / 墓碑 message_keys 中（被容量淘汰/墓碑过期）→ 系统看不到 → 按新事件处理。
+C. 模型引用墓碑但 msg_key 未命中（只是主题相似）→ 不确认同一事件 → 按新事件。
+D. 外部进程直接改 state 表不经过 EMOTION_LOCK → 快照一致性只对进程内线程成立。
+E. 墓碑只保留最近 3 条 message_keys；容量之外的重复无法识别。
+F. 以上均不通过 cause_sig 相似度、人物、关键词来「补救」，因为那会制造虚假的身份判断。
+
+==============================================================
+八、不变量清单（第十二轮更新）
+==============================================================
+1. 已物理删除的活动情绪必有完整墓碑（提交前从 cleared_records 断言）。
+2. cleared_records 先复制后移除，信息不丢。
+3. 情绪、墓碑、新 ID、seq 在同一事务同成同败（第十一轮不变）。
+4. 新 ID 只在 S1（seq 可读）分配；禁 NEW 的路径不产生新 ID、不写 seq（第十一轮不变）。
+5. 正式 emotions 无缺 ID、无 "__PENDING__"；正式 tombstones 无 "__PENDING__"。
+6. ID 永不重复、永不复用；墓碑 id 永不变成活动 id。
+7. 仅当「目标 rev 与快照一致」或「墓碑引用 + msg_key 命中」时才执行确定动作；其它按新候选或丢弃。
+8. 快照一致：active 与 tombstones 同锁、同连接、同 now 读取。
+9. 快照过期（stale）时，模型动作整批作废，不用旧快照做新决定。
+10. 坏 JSON 不被空列表覆盖；emotions/tombstones 损坏时整轮暂停。
+11. 失败路径不阻断主聊天回复。
+12. 不新增持久化机制（无新表、无全局消息表、无 event_key、无重试队列、无新 state key）。
+13. 不宣称严格去重；无法确定的重复明确留作已知限制。
+
+==============================================================
+九、测试方案与验收标准（只写方案，不执行）
+==============================================================
+快照一致性
+- 快照读取期间另一线程提交了一次「清除+写墓碑」（可用可控桩模拟）：第一把锁读到的 active 与 tombstones 必须是同一提交后的状态；不允许出现「旧 active + 新墓碑」或「新 active + 旧墓碑」。
+- 一个 key 损坏、另一个正常：整轮暂停，不调用模型，不写任何 key。
+- 缺失一个 key：视为空列表，不报错。
+- 过期边界：now - cleared_ts == TOMBSTONE_WIN 视为过期；快照与清理结果一致。
+
+stale判定
+- 快照后另一线程 raise 某条（rev+1）：第二把锁 stale → 全部动作 dropped(snapshot_stale)，decay 仍提交。
+- 快照后另一线程 NEW 了一条：stale → 本次不再新增。
+- 快照后另一线程 clear 某条并写墓碑：stale → 不复活、不重复。
+- 纯时间衰减清零（无其它语义变化）：不算 stale；针对该条的动作因 target_missing 丢弃，其余动作可执行。
+- 墓碑仅因时间过期消失：不算 stale。
+
+墓碑引用与 msg_key
+- 引用未过期墓碑且 msg_key 命中 message_keys → 跳过、不新建。
+- 引用未过期墓碑但 msg_key 未命中 → 降级 add_new（新 id），旧 id 不复用。
+- 引用已过期墓碑 → 降级 add_new。
+- 未引用墓碑、msg_key 命中墓碑 → 放行 add_new，诊断记 ambiguous_msgkey_hit（验收标准是行为如此，而不是拦截）。
+- 同一消息两个合理事件（同批两个 add_new）→ 两条都建（容量内），不互相合并。
+
+动作顺序与容量
+- 两 add_new + 一 clear，模型数组顺序打乱 → 结果一致（clear 先执行，容量最后判）。
+- 同目标 clear/soften/raise 冲突 → 按优先级取一个。
+
+回归（第十一轮不变量）
+- seq 缺失/损坏 → 无 NEW、不写 seq；已有更新可保存。
+- 事务异常回滚 → 无部分提交。
+- 模型失败 → 只保存衰减与墓碑过期清理。
+
+验收：以上场景全部通过；且线上日志能区分 dropped 原因（snapshot_stale / rev_mismatch / target_missing / duplicate_msg / tombstone_duplicate / active_max / new_blocked_seq）与诊断 ambiguous_msgkey_hit。
+
+==============================================================
+十、仍然存在的限制与风险
+==============================================================
+- 见第七节 A–F：全局去重不可得，属设计取舍而非遗漏。
+- stale 命中会丢一次新情绪判定 → 下一封消息重判；在低并发下概率极低。
+- 模型本身在「引用墓碑」上的稳定性（是否总能正确引用）待实测；引用不可靠会退化为按新事件处理，可能多出事件。
+- 单进程线程保证边界；多进程/外部写入不在保护内。
+- 隐式事务并发充分性仍待编码阶段压测核实。
+- flash 模型对「同事件/同主题」的区分能力有限，仍需实测校准。
+
+==============================================================
+十一、源码对应（已核实 / 新增设计）
+==============================================================
+【已核实可复用】
+- server.py:54 DB_PATH；75–78 db()；87 state 表；639–645 state_get/state_set。
+- server.py:625 maybe_extract；memory.py:470/477 daemon 线程；proactive_loop。
+- server.py:797 save_msg lastrowid；web 9142 / QQ 6920 / 光遇 8974。
+- 现有锁 2024/3768/4203；非阻塞 acquire 5172；impulses kv 6185。
+
+【新增设计（源码尚不存在）】
+- state key：emotions、emotion_tombstones、emotion_seq（沿用前轮）。
+- 本轮新增函数：read_snapshot、snapshot_is_stale、unexpired、expired。
+- 沿用并调整签名：merge_actions（新增 latest_tomb 入参）、merge_tombstones（新增 now 入参）。
+- 未新增任何表、字段、持久化 key、事件 ID 体系或重试机制。
+
+边界声明：本稿所有结构、锁、函数、事务封装均为【新增设计】；线上仍是旧 state.mood 半成品，情绪判定结果未进入聊天链路。本稿仅为纯设计，代码未修改、未测试、未上线。Phase 2 情绪系统仍未获授权实施；Phase 0/1 之外的编码、测试、上线需用户再次确认。完成后等待下一步授权，不自行实施。

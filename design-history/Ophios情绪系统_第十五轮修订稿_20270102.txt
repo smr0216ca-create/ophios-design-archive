@@ -1,0 +1,832 @@
+Ophios（玄逸）情绪系统 · 第十五轮设计修订稿（纯设计，未实施）
+======================================================================
+日期：2027-01-02
+状态声明：本轮仅完成设计审查。未修改代码、数据库、提示词、记忆或线上配置，未执行测试，未上线。Phase 2 情绪系统仍未获授权实施；第十五轮设计完成不代表获得实施授权。
+本轮范围：处理第十四轮遗留的 11 个未闭合问题（MISSING 双锁不一致、模型输入与投影字段不一致、recent_msgs 顺序语义、同目标动作依赖数组顺序、未知字段未拒绝、cause_sig 来源未闭合、emotion_seq 语义与分配公式、时间戳边界、模型动作 schema、清除记录与墓碑闭环、提交前一致性断言），并重新输出完整伪代码。
+严格分栏：【已核实源码】／【此前设计（第八至十四轮，未实现）】／【本轮新增设计】／【待编码阶段核实】。不虚构未检查源码，不把设计/伪代码说成线上能力。
+
+授权边界（不变）
+- 已批准：Phase 0、Phase 1。
+- 未授权：Phase 2、Phase 3、Phase 4、Phase 5。
+
+==============================================================
+〇、已核实源码事实（2027-01-02 复核）
+==============================================================
+- 线上 server.py（/opt/ophios/server.py，9465 行）无 EMOTION_LOCK / emotions / emotion_tombstones / emotion_seq / update_emotions / sweep_emotions / read_snapshot / apply_time_decay / merge_actions 等任何实现；情绪相关仅旧 state_get/state_set("mood", …)（5914/5927/6401/7160）。
+- state 表 k/v（87）；state_get/state_set 各自新连接独立提交（639–645）；db() 默认 isolation_level=""、无显式 BEGIN（75–78），默认下 SELECT 不开启事务。
+- 结论：本轮所有 schema、函数、规则均属设计，线上未实现；「ID 格式 evt_%04d」「seq=下一个可用序号」「cause_sig=normalize(cause)」均来自此前设计稿（第九至十一轮），不是源码事实。
+
+==============================================================
+一、第十四轮遗留问题逐项审查表
+==============================================================
+| # | 第十四轮问题 | 性质 | 本轮修复 |
+|---|------------|------|---------|
+| 1 | MISSING 第一把锁视为合法空列表、第二把锁要求 VALID → 首次部署无法落库 | 逻辑矛盾 | 两把锁统一共用同一 normalize 后的三态校验；MISSING → VALID 空列表，见第二节 |
+| 2 | 模型入参为完整 active_view（含 5 个内部字段），而投影只比较 12 个字段 | 输入边界不清，可能字段进模型却不触发 stale | 采用 C：内部视图与模型 DTO 分离，DTO 字段 = 投影字段，见第三节 |
+| 3 | recent_msgs 被 sorted 比较，但其顺序决定 [-3:] 淘汰谁 | 错误规范化 | recent_msgs 保留顺序参与 DTO 与投影比较；message_keys/evidence 无序可排序，见第四节 |
+| 4 | raise 与 add_existing 同优先级、同 op 不同参数未定义 → 依赖模型数组顺序 | 违反顺序无关不变量 | 固定全序 clear > soften > raise > add_existing；动作 schema 不允许多余参数，同 op 同目标必相同；见第五节 |
+| 5 | validate_emotion 未校验「未知字段」 | 严格 schema 不严格 | 全部 schema 一律实际键集合 == 期望键集合，未知/缺失均拒，见第六节 |
+| 6 | emotion 无 cause_sig，墓碑 cause_sig 总是空 | 字段来源未闭合 | 采用 B：墓碑 cause_sig 由 emotion.cause 确定性派生（normalize+截断），不新增 emotion 字段，见第七节 |
+| 7 | emotion_seq 是「下一个可用序号」，但分配公式先 +1 再赋 | 语义与公式矛盾，会产生跳号 | 唯一语义 next available；id = evt_%04d(seq)，然后 seq++；见第八节 |
+| 8 | 时间戳允许晚于 now → 负时长/永不过期 | 边界缺失 | 允许 CLOCK_SKEW=300s 容忍窗（防并发后写 now 误判），超窗 CORRUPT；窗内不钳制写入、仅计算按 0 处理；见第九节 |
+| 9 | model_action 无严格 schema，list/dict 入去重 key 可抛 TypeError | 单条动作可炸整轮 | 每 op 独立白名单+类型范围，先校验再归并，单条丢弃不影响其他；见第十节 |
+| 10 | union_records/merge_tombstones 合并规则未写全 | 清除→墓碑闭环不完整 | 唯一键 id、来源固定、含冲突处理、过期重置 cleared_ts、见第十一节 |
+| 11 | persist 前校验不足 | 可能写入坏状态 | 增加 validate_final_state 全量断言，写前序列化，见第十二节 |
+| 12 | 第十四轮 id 正则 ^[1-9][0-9]*$ 与此前设计 evt_%04d 冲突 | 跨轮自相矛盾 | 本轮 schema 改为 ^evt_(0\d{3}|[1-9]\d{3,})$，见第六节 |
+| 13 | 第十四轮 S1/S2/S3 只有三态，此前设计是 S1–S5（含 S4/S5 缺失暂停 NEW） | 回退旧不变量 | 恢复第十一轮 S1–S5 完整判定，见第二节/第八节 |
+
+==============================================================
+二、MISSING / VALID / CORRUPT 统一三态规则（问题一）
+==============================================================
+2.1 判定只做一次，两把锁共用同一函数
+load_state_list(raw_text, kind, now) 返回 (items, status)：
+- 读不到该 key 行 / 值为 NULL → (空列表, "VALID_EMPTY_MISSING")，语义等同空列表。
+- 读到文本：严格解析 + 严格 schema + 唯一性 → 通过为 (列表, "VALID")；任何失败为 (None, "CORRUPT_JSON" | "CORRUPT_SCHEMA")。
+第一把锁与第二把锁都调用这个同一函数，且对返回的 VALID_EMPTY_MISSING / VALID 一视同仁为「合法可继续」；CORRUPT 一律整轮暂停不写任何 key。彻底消除「第一把锁接受、第二把锁拒绝」的差异。
+
+2.2 八种组合状态表（now 为冻结 now）
+| # | emotions | tombstones | 结果 |
+|---|----------|-----------|------|
+| 1 | MISSING | MISSING | 二者皆视空 → VALID；本轮可正常处理（若 seq 属 S4 则禁 NEW）；可正常持久化 |
+| 2 | MISSING | VALID | emotions 视空 + tombstones 原样 → 继续；写回时 emotions 写为最终数组（不含缺失旧条目） |
+| 3 | VALID | MISSING | tombstones 视空 + emotions 原样 → 继续 |
+| 4 | CORRUPT | MISSING | 整体暂停：不调模型、不写任一 key、保留原文本、日志 corrupt_* |
+| 5 | MISSING | CORRUPT | 整体暂停（同上） |
+| 6 | VALID 空[] | VALID 空[] | 同 #1，正常继续 |
+| 7 | MISSING | VALID 非空 | 同 #2：emotions 视空，墓碑不动；已有墓碑仍参与模型上下文与去重 |
+| 8 | VALID 非空 | MISSING | 同 #3 |
+
+2.3 首次部署如何进入第一次合法持久化
+- 受控首次部署（部署期人工，不是运行时分支）：部署脚本按受控流程写入 emotion_seq=0（S3），emotions、tombstones 可不写（缺失即空）或写 []。
+- 运行时第一次 update_emotions：第一把锁读 emotions MISSING→[]、tombstones MISSING→[]、seq=0（S1）→ 模型 → 第二把锁重读（同样 MISSING→[]，seq=0）→ 若有 add_new：id 从 0 起分配 evt_0000、evt_0001…，seq 写为已分配数 → 单事务写 emotions（即便为空也写 []，因为本轮发生过合法写入）、tombstones、emotion_seq。
+- 若部署时未做受控初始化（seq 缺失）：运行时进入 S4/S5，禁 NEW（不自动归零、不扫描猜号），已有情绪更新可保存（写 emotions/tombstones，不写 seq）。此时 emotions/tombstones 缺失仍按空列表继续，但不会产生任何新 ID。
+
+2.4 emotion_seq 缺失时第一次 NEW 如何处理
+- 运行时永不自动把缺失 seq 当 0。只有部署期受控初始化写入 seq=0 后，运行时读到 S1(0) 才允许 NEW；首次 NEW 分配 evt_0000，随后 seq=1。若备份/人工恢复，需按第十一轮规则核对备份 seq 不低于历史水位。
+
+==============================================================
+三、模型输入 DTO 与 stale 投影字段完全一致（问题二）
+==============================================================
+采用方案 C（内部完整视图 + 严格的只读模型 DTO），并要求 DTO 字段集合 == 投影字段集合、同值同源。
+
+3.1 内部视图 active_internal（第二把锁/merge 使用）：
+含全部 17 字段（id, rev, kind, valence, intensity, confidence, cause, evidence, recent_msgs, status, raised, raise_count, source, since_ts, last_ts, last_decay_ts, decay_source）。
+3.2 模型 DTO
+- model_active_view(e) 输出 12 字段白名单（与投影完全一致）：
+  id, rev, kind, valence, intensity, confidence, cause, evidence, recent_msgs, status, raised, raise_count
+  其中 evidence 排序（无序），recent_msgs 保序（有序，见第四节）。
+- model_tomb_view(t) 输出 5 字段白名单：
+  id, kind, message_keys（排序，无序）, cause_sig, cleared_ts
+- DTO 由已校验、冻结 now 的视图构造；模型函数只接收 DTO 列表（不是内部字典）。模型输入序列化只序列化 DTO。
+3.3 投影直接由 DTO 构造
+canonical_active(dto_list) 与 canonical_tomb(dto_list) 只读取 DTO 字段（不再碰内部字典），所以「模型看到什么 = stale 比较什么」在结构上保证，不会出现模型输入有 last_ts 而投影没有的情况。
+3.4 内部字段是否应进模型 —— 逐个审查结论
+| 字段 | 是否进模型 DTO | 理由 |
+|------|--------------|------|
+| source | 否 | 创建来源（如 her_message/web）；不参与任何动作分支；强制排除在模型 DTO 之外（见 3.5） |
+| since_ts | 否 | 创建时间，不参与衰减/动作/模型判断；只作记录 |
+| last_ts | 否 | 最近更新时间；其唯一语义作用是通过衰减计算进入 intensity，结果已在 DTO 的 intensity 中；模型不需要知道绝对时间 |
+| last_decay_ts | 否 | 衰减记账，结果已在 intensity；暴露只会增加上下文噪声 |
+| decay_source | 否 | 衰减策略标识，结果已在 intensity；同样不需要 |
+说明：以上字段若变化（仅元数据而衰减视图相同），动作行为完全相同（字段依赖表已核对），不 stale 安全；如果它们变化导致衰减视图 intensity 变化，则投影会检出。
+3.5 防止内部字段意外泄漏
+- model_decide_emotions 的签名只接收 model_active_view / model_tomb_view 生成的新列表（构造时 dict 白名单拷贝），不传内部对象、不传 snapshot 对象、不把 log/调试字段拼进提示词。
+- 单元测试断言：序列化后的 DTO 键集合 == 投影键集合，且不含 [source, since_ts, last_ts, last_decay_ts, decay_source]。
+3.6 墓碑对应关系
+canonical_tomb 与 model_tomb_view 均使用 {id, kind, message_keys, cause_sig, cleared_ts}；message_keys 在 DTO 构造时即排序，投影直接用它，两者一致。
+
+==============================================================
+四、recent_msgs 顺序语义与投影规则（问题三）
+==============================================================
+4.1 审查结论
+1. recent_msgs 确实保存加入顺序：【此前设计】add_existing 追加 msg_key 到末尾，超过 3 截断保留最后 3。
+2. 淘汰确实按 [-3:] 删除最早元素：【此前设计】。
+3. 除 [-3:] 外无其他按顺序保留项的逻辑；模型可见顺序（若 DTO 给列表）也应有确定语义。
+4. 模型是否看到顺序：本轮决定 DTO 保留同一顺序（不排序），模型与投影一致。
+5. stale 应否检测顺序变化：应检测。相同成员不同顺序会改变未来淘汰结果，属真实语义差异。
+6. tombstone.message_keys：仅做「成员是否含 msg_key」判断，无顺序语义 → 保持无序；写入时即按字符串排序存储，投影与 DTO 同排序。
+7. evidence：仅作参考证据列表，无顺序语义 → 无序，统一排序。
+
+4.2 方案选择
+- 选 A：recent_msgs 保留顺序，投影与 DTO 都保留顺序（有序比较）。
+- 不选 B（改无序集合需重设淘汰规则，改动大且丢失时间先后）。
+- 不选 C（拆结构 = 新增字段，违反约束）。
+
+4.3 规范化规则修订
+- canonical_active：evidence 排序；recent_msgs 原样（不排序）；其余按值。
+- model_active_view：evidence 排序；recent_msgs 原样；与 canonical 保持一致。
+- canonical_tomb / model_tomb_view：message_keys 排序。
+- 因此「列表换序不误报 stale」只对真正无序的 evidence / message_keys 成立；recent_msgs 换序会触发 stale（正确）。
+- recent_msgs 更新规则不变：(old + [msg_key])[-3:]；schema 仍校验无重复元素。
+
+==============================================================
+五、动作确定性归并（问题四）
+==============================================================
+采用 A（固定全序）+ 强化：先每动作严格 schema 校验 → 再按 target_id 分组 → 每组按唯一优先级取一（并列时同 op 同目标，因 schema 不接受额外参数，两条必等价，任取一）。不同目标互不影响。
+
+5.1 固定全序（数值越大越优先）
+clear(5) > soften(4) > raise(3) > add_existing(2)
+理由：clear 最安全不可被覆盖；soften 与 raise 方向相反取降级保守；raise 与 add_existing 均为强化，固定 raise 优先以避免依赖数组顺序。ref_tombstone/add_new 无 target 活动冲突，不参与分组，单独按确定性顺序处理。
+
+5.2 决策表（同 target_id）
+| 组合 | 结果 |
+|------|------|
+| clear + soften | 执行 clear，soften 记 dropped(conflict_loser) |
+| clear + raise | clear 胜 |
+| clear + add_existing | clear 胜 |
+| soften + raise | soften 胜（保守） |
+| raise + add_existing | raise 胜（固定全序，与数组顺序无关） |
+| 两条 raise（同 op 同目标，schema 仅 {op,target_id}） | 等价，去重为一条 |
+| 两条 add_existing | 等价，去重为一条 |
+| 两条 soften 参数不同 | 不可能（soften schema 无参数，仅 target_id）；多余字段 → 该条 schema 拒绝 |
+| 两条 clear 参数不同 | 同上，不可能 |
+| 未知 op | 单条拒绝 bad_action |
+| 同目标互相矛盾（如 clear+raise） | 按上表确定性取一，不整组拒绝（保证 clear 不被丢） |
+| 不同 ID 混合排列 | 完全按 target_id 分组，互不影响 |
+| 同批重复动作 | 同 op+同目标折叠为 1；add_new 同批同内容 key 去重 |
+
+5.3 执行顺序固定：先全部 clear、再全部 soften、再全部 raise、再全部 add_existing，最后 add_new 候选；每条内部按 target_id 升序处理。全部动作归并完成后才执行，不边读边执行（归并与执行分离）。
+
+==============================================================
+六、严格字段白名单（问题五）
+==============================================================
+总规则：对每一种对象，解析→校验时一律实际键集合 == 期望键集合（exact match）；未知字段、缺失字段都拒绝；不忽略未知字段、不做类型转换。
+
+6.1 持久化 emotion schema（17 字段，全部必填）
+id: str，^evt_(?:0\d{3}|[1-9]\d{3,})$（修正第十四轮，对齐此前设计 evt_%04d）
+rev: int≥1；kind: str 1–32；valence: number[-1,1]；intensity: int∈{1,2,3}；confidence: number[0,1]；cause: str≤200；evidence: list[str]≤3 不重复；recent_msgs: list[str]≤3 不重复（有序）；status: "active"|"softening"；raised: bool；raise_count: int≥0；source: str≤64；since_ts: int≥0；last_ts: int≥0；last_decay_ts: int≥0 ≤last_ts；decay_source: str≤64。
+时间戳另加第九节边界约束。
+
+6.2 持久化 tombstone schema（5 字段，全部必填）
+id: str 同上正则；kind: str 1–32；message_keys: list[str]≤3 不重复（存储时排序）；cause_sig: str≤60；cleared_ts: int≥0。
+
+6.3 内部衰减视图 schema：与持久化 emotion 相同 17 字段（apply_time_decay 输出必须仍是这个 schema，不增删字段，否则校验失败）。
+6.4 模型输入 DTO schema：active 12 字段、tomb 5 字段（见 3.2），exact match。
+6.5 模型动作 schema：见第十节，每 op exact match。
+6.6 事务提交对象 schema：final_active 每条 == 6.1；final_tomb 每条 == 6.2；pending_new 内部临时对象只含 {kind, valence, confidence, cause, evidence(可空), source, recent_msgs=[msg_key], since_ts=now, last_ts=now, last_decay_ts=now, decay_source="", status="active", raised=False, raise_count=0, rev=1}（无 id，id 在提交时填）；任何未知字段拒绝。
+6.7 版本兼容：本轮不引入版本字段、不做向后兼容读取（新增字段=违反不新增持久化字段约束）；若未来要加字段，必须先出设计并明确迁移，不在运行时静默容忍旧/新字段。
+6.8 逐项回答：emotion 严格白名单？是。tombstone？是。未来版本兼容？本轮不做。读旧字段？不允许（未知即 CORRUPT）。写未知字段？不允许。内部临时字段进正式对象？不允许（DB 唯一例外是 pending_new 在事务内构造最终对象时补全 id 再校验）。pending_new 未知字段？不允许。模型返回未定义动作字段？单条拒绝。
+
+==============================================================
+七、cause_sig 最终方案（问题六）
+==============================================================
+审查：
+1. 【此前设计】第 8 轮定义 tombstone 含 cause_sig；第 9 轮定义「cause_sig 生成：对 cause 做规范化（去首尾空白、转小写、去多余标点）后截断到固定长度；仅作文本参考，不参与匹配」；第 10/11 轮沿用其仅参考、不用于身份判断。
+2. emotion 未正式定义 cause_sig（第 9 轮「merge_actions 若只剩 ID 会丢 kind/recent_msgs/cause_sig」暗示清除记录当时带 cause_sig，但 emotion schema 没有该字段 → 第十四轮 r.get("cause_sig") or "" 永远空，问题成立）。
+3. 应由 cause 派生；不需要哈希（只作参考），规范化规则沿用第 9 轮。
+4. 规范化：去首尾空白 → 转小写 → 连续标点折叠为单空格/去除首尾标点 → 截断 60 字符；确定性、无损语义参考。
+5. 允许为空（cause 为空 → cause_sig=""）。
+6. 参与模型输入（墓碑 DTO 含 cause_sig，按第 11 轮 5.1）。
+7. 参与 stale：是（canonical_tomb 包含 cause_sig，值来自墓碑自身，不重算）。
+8. 仅诊断/参考：是，绝不参与身份/去重/合并判断（不变量保留）。
+9. 墓碑保留 cause_sig：保留（沿用第 8–11 轮墓碑字段）；生成时机是「清除记录 → merge_tombstones 建墓碑」。
+
+选择：方案 B（从 emotion.cause 确定性派生 cause_sig，emotion 不新增字段）。
+规则：
+- derive_cause_sig(cause: str) -> str：strip → lower → 正则去首尾标点、把连续标点/空白折叠为单空格 → 取前 60 字符。
+- merge_tombstones 新建墓碑时 cause_sig = derive_cause_sig(record["cause"])。
+- 已有墓碑保留原 cause_sig，不重写。
+- 不在去重/身份判断中使用 cause_sig（只读参考）。
+
+==============================================================
+八、emotion_seq 唯一语义与分配公式（问题七）
+==============================================================
+8.1 唯一语义（回顾第 8–11 轮）
+- emotion_seq = 「下一个可用序号」（next available），不是 last_used。
+- 首次受控初始化值：0（S3 部署期写）。
+- 分配公式：新 ID = "evt_%04d" % seq；分配后 seq = seq + 1。第十四轮 `next_seq = base_seq; next_seq += 1; id=str(next_seq)` 是 off-by-one + 格式错误，本轮修正。
+8.2 状态判定（沿用第 11 轮 S1–S5）
+| 状态 | 含义 | 允许 NEW | 处理 |
+|------|------|---------|------|
+| S1 | seq 存在且为规范非负十进制整数 | 是 | 信任 seq；事务内分号 |
+| S2 | seq 存在但损坏/不可解析 | 否 | 只写 emotions+tombstones，不读/不写/不重置 seq，保留原值 |
+| S3 | seq 缺失且属受控首次部署初始化 | 是（部署期已写 0 后即 S1） | 部署脚本写 seq=0 |
+| S4 | seq 缺失，运行时发现（非受控） | 否 | 禁 NEW；不扫描猜水位；已有更新可保存 |
+| S5 | seq 缺失、emotions/tombstones 均空但无受控初始化记录 | 否 | 按 S4，不自动从 0 起 |
+8.3 逐项例子
+- 首次初始化：seq=0。
+- 分配 1 个 NEW：读 seq=0 → id="evt_0000" → 事务写 seq=1。
+- 连续分配 3 个：seq=0 → evt_0000, evt_0001, evt_0002 → 写 seq=3。
+- 事务回滚：整事务（emotions/tombstones/seq）一起回滚，seq 回到旧值；已提交的历史 seq 不降低。
+- 进程重启：seq 持久在 state，重启后从持久值继续，不从内存恢复。
+- 与已有 active/tombstone ID 冲突：分配前检查生成的 id 是否已存在于当前 active 或 tombstone（或 active 与 tomb 之外，本应无交集）；若冲突 → 视为 seq 数据损坏/异常，整轮中止 NEW 写入（不跳过、不猜、不覆盖、不复活），日志 seq_conflict，事务不提交任何新 ID；已有更新也可一并放弃并整轮回滚，等人工处理。
+- 墓碑过期不释放旧号：seq 单调递增，永不复用。
+- 不得扫描 emotions/tombstones 的 max 来起号。
+
+==============================================================
+九、时间戳边界规则（问题八）
+==============================================================
+9.1 规则
+- 单位统一：Unix 秒（int）。毫秒写入会落在未来远超窗口 → 直接被拒（CORRUPT），不会误用。
+- 约束（在冻结 now 下校验）：
+  since_ts <= last_ts <= last_decay_ts? 更正：last_decay_ts <= last_ts（沿用第十四轮）；since_ts <= last_ts；所有 ts >= 0；
+  ts <= now + CLOCK_SKEW（CLOCK_SKEW = 300 秒）；
+  cleared_ts <= now + CLOCK_SKEW。
+- 窗口依据：单进程多线程中，线程 B 可能以更晚的 now_B 写入 last_ts=now_B；线程 A 持有较早 now_A 再读到时 last_ts 会略大于 now_A。300s 覆盖此类正常并发偏差与少量 NTP 调整，同时远小于系统异常间隔；超窗即判异常数据。
+- 选择 B + C 结合：B 的固定容忍窗（不是「任意未来都合法」）+ 只在计算里钳制、不改原始数据。
+  · 若 last_ts > now（但在窗口内）：apply_time_decay 计算时长 = max(0, now - last_ts) = 0，不衰减；不修改存储的 last_ts。
+  · 若 cleared_ts > now（窗内）：墓碑年龄 = max(0, now - cleared_ts) = 0，视为未过期；不改写 cleared_ts。
+- 超窗（now + 300 < ts）→ 该 key 判 CORRUPT_SCHEMA（整轮暂停，不静默修正；等待人工处理）。
+- 时钟回拨（now 小于已存 last_ts 但 ≤300s）：按上条钳制为 0 时长，不报错；回拨超过 300s 的异常按超窗 CORRUPT（人工）。
+- 时钟向前跳跃：now 变大，衰减/过期照常计算；无特殊处理（如果跳跃巨大导致大量过期，属正常时间语义）。
+- 同一轮只冻结一次 now；apply_time_decay / merge_tombstones 不得重新读取 time.time()，只用传入 now。
+9.2 是否允许毫秒：不允许（会超窗）；TS_MAX = now + CLOCK_SKEW 拒绝。
+
+==============================================================
+十、model_action 严格 schema（问题九）
+==============================================================
+10.1 顶层：模型返回必须为 list；非 list → model_failed，model_ok=False，仍保存衰减与过期清理；空 list = 无动作（合法）。
+10.2 每种 op 的字段白名单（exact match，多/少字段均单条拒绝）
+| op | 必需字段 | 类型与范围 |
+|----|---------|-----------|
+| clear | op, target_id | target_id: str 匹配 ^evt_(?:0\d{3}|[1-9]\d{3,})$ |
+| soften | op, target_id | 同上 |
+| raise | op, target_id | 同上 |
+| add_existing | op, target_id | 同上 |
+| ref_tombstone | op, target_id, kind, valence, confidence, cause | target_id 同上（墓碑 id）；kind str 1–32；valence num[-1,1]；confidence num[0,1]；cause str≤200 |
+| add_new | op, kind, valence, confidence, cause | 同上 |
+（ref_tombstone 需带降级为 add_new 候选所需字段；若降级时缺字段则该条已在 schema 被拒。）
+10.3 校验与拒绝
+- 单条动作损坏只丢该条（dropped reason=bad_action/unknown_op/...），不影响同批其他合法动作，不影响本轮衰减持久化。
+- 未知字段 → 单条拒（不忽略）；未知 op → 单条拒；缺必需字段 → 单条拒；类型错/越界 → 单条拒；非法 target_id → 单条拒。
+- 不允许 list/dict 进入去重 key：schema 校验后所有字段为标量（str/num/bool），去重 key 只由已校验标量构成 → 不抛 TypeError。
+- 禁止模型指定正式新 ID（add_new/ref_tombstone 无 id 字段，出现即 schema 拒）；禁止修改 emotion_seq；禁止生成持久化 tombstone；禁止覆盖系统字段（rev/status/ts 等不在动作白名单）。
+- add_new 同批重复：key=(kind, cause, valence, confidence, msg_key)，完全一致才去重（保留一条，dropped duplicate_new_in_batch）；不同合理事件仍各自保留。
+- 模型调用异常：model_ok=False，仍保存合法衰减与墓碑过期清理。
+
+==============================================================
+十一、清除记录与墓碑生成闭环（问题十）
+==============================================================
+11.1 唯一键与来源
+- 清除记录唯一键 = id。
+- 清除记录唯一规范来源：
+  · decay_cleared：apply_time_decay 返回的已校验条目（强度归零被移除）；
+  · acted_records：merge_actions 执行 clear 时 deepcopy 的 latest_active_view 中的完整有效条目。
+- 不允许其他来源生成清除记录。
+
+11.2 union_records(decay_cleared, acted_records)
+- 按 id 去重；key 冲突时可证明不会发生：apply_time_decay 先移除归零条目 → kept 不含它们 → merge_actions 的 clear 找不到该 id（target_missing）→ acted_records 不可能包含 decay_cleared 中的 id。若发生（防御性）→ 视为内部错误，整轮回滚，不合并猜测。
+- 同一 id 字段必一致（同一 base 快照 + 不可变身份字段）；若不同 → 内部错误中止。
+
+11.3 merge_tombstones(t0, cleared_records, now)
+- 先过滤过期（按冻结 now；age=max(0, now - cleared_ts)）：保留 age < TOMBSTONE_WIN 的旧墓碑。
+- 对每条新清除记录：
+  · 若 id 已在保留墓碑中（理论不会：active 与 tomb 不应交；但过期墓碑已被过滤后可能同 id？—— 不会，因为过滤是删除过期项，若新记录 id 与过期墓碑同 id，说明 ID 被复用，属损坏）→ 规则：若该 id 存在于「过滤前」的 t0（无论是否过期）→ 判定为 ID 复用异常，整轮不提交（validate_final_state 报 tomb_id_reuse）。所以正常路径不会遇到已存在墓碑。
+  · 新建墓碑：{id, kind=record.kind, message_keys=sorted(record.recent_msgs)[:3], cause_sig=derive_cause_sig(record.cause), cleared_ts=now}。
+- 已有墓碑永不改写：不重置 cleared_ts、不覆盖 message_keys、不覆盖 cause_sig（本轮正常不会遇到同 id；若遇到按上条中止）。
+- 自然过期边界：age >= TOMBSTONE_WIN 视为过期（与第 12 轮一致），过期即从存储中移除；移除后其 id 仍永不复用（seq 不回退）。
+- 同一事件不会重复生成墓碑（按 id 唯一 + 已存在拒绝）。
+- 结论：任何从 active 物理移除的 id（无论是衰减归零还是 clear），在同一事务内都恰好生成一条墓碑；validate_final_state 断言 closed。
+
+11.4 「旧墓碑已过期，同 ID 又出现在 active」
+- 该状态通过 validate_pair 检查（active id ∩ tombstone id 非空 → CORRUPT）拦截；但若墓碑已过期被清理后 active 中出现同 id，只能来自 seq 错误回退/人工写入——validate_final_state 校验「新分配 id 不得低于 seq 历史」无法追溯，故列为限制：只能在读取时检测 active 内 id 是否 ≤ 已分配水位？——不可能，因为 seq 是 next available，正常 active id 都小于 seq；同一 id 出现在 active 且不在墓碑不算矛盾。因此「过期墓碑同 id 再出现」只能在墓碑尚未被清理前由 validate_pair 拦截；已清理后无法区分，如实列为已知限制，且靠 seq 单调（不后退）从根上防止。
+
+==============================================================
+十二、提交前最终校验 validate_final_state（问题十一）
+==============================================================
+在事务写入前执行，全部通过后才序列化并写库；任一失败不写任何 key（三个 key 同成同败）。
+断言清单：
+A. final_active 每条通过 validate_emotion（含 exact keys、类型范围、时间戳边界、结构）。
+B. final_tomb 每条通过 validate_tombstone（含 exact keys、排序 message_keys、cause_sig 长度）。
+C. active id 集合无重复；tomb id 集合无重复；active ∩ tomb == ∅。
+D. final_active 数量 ≤ ACTIVE_MAX；final_tomb 长度合理（记录上限，如 ≤ 5000，超出报警但不静默截断？——设计为断言 ≤ TOMB_MAX=2000，超出中止，防膨胀）。
+E. 所有新分配 id 唯一、均来自 seq 连续区间 [base_seq, base_seq+k)，形式 evt_%04d 正确，且不与旧 active/tomb 任何 id 冲突。
+F. final_seq == base_seq + k（k=pending_new 数）；若 k=0 且 S1，则 seq 不写（保持原值，值仍为 base_seq）；若 S2/S4/S5 则不允许 k>0。
+G. 正式 final_active 不含 "__PENDING__"。
+H. 每个被移除的旧 active id（old_active_ids − final_active_ids）都恰好有一条对应 tombstone（cleared_records 覆盖）。
+I. 每条 cleared_record 均能在 final_tomb 找到同 id。
+J. 无未知字段：每对象键集合 == schema 期望（A/B 已保证）。
+K. JSON 序列化试跑成功（json.dumps 可序列化且结果可被 json.loads 回读、通过 schema），否则中止。
+L. cleared_records 中无重复 id；old active 校验通过。
+所有断言失败 → raise FinalStateError → 外层捕获 log code=final_validate_failed，事务不开始/回滚，不写任何 key。
+
+==============================================================
+十三、完整伪代码（本轮重新输出全部）
+==============================================================
+
+13.1 常量
+  ACTIVE_MAX = <沿用此前设计值>
+  TOMBSTONE_WIN = <沿用此前设计值，秒>
+  TOMB_MAX = 2000
+  CLOCK_SKEW = 300
+  ID_RE = r"^evt_(?:0\d{3}|[1-9]\d{3,})$"
+  EMOTION_KEYS = {"id","rev","kind","valence","intensity","confidence","cause","evidence",
+                  "recent_msgs","status","raised","raise_count","source","since_ts",
+                  "last_ts","last_decay_ts","decay_source"}
+  TOMB_KEYS = {"id","kind","message_keys","cause_sig","cleared_ts"}
+  DTO_ACTIVE_KEYS = {"id","rev","kind","valence","intensity","confidence","cause","evidence",
+                     "recent_msgs","status","raised","raise_count"}
+  DTO_TOMB_KEYS = TOMB_KEYS
+  ACTION_KEYS = {
+    "clear": {"op","target_id"}, "soften": {"op","target_id"},
+    "raise": {"op","target_id"}, "add_existing": {"op","target_id"},
+    "ref_tombstone": {"op","target_id","kind","valence","confidence","cause"},
+    "add_new": {"op","kind","valence","confidence","cause"},
+  }
+
+13.2 严格 JSON 解析与基础校验
+  def _reject_const(x): raise ValueError("non-finite")
+  def _no_dup(pairs):
+      d = {}
+      for k, v in pairs:
+          if k in d: raise ValueError("duplicate key")
+          d[k] = v
+      return d
+  def strict_loads(text):
+      return json.loads(text, parse_constant=_reject_const, object_pairs_hook=_no_dup)
+  def is_int(x): return isinstance(x, int) and not isinstance(x, bool)
+  def is_num(x): return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+  def is_str(x, n=200, lo=0): return isinstance(x, str) and lo <= len(x) <= n
+  def is_id(x): return isinstance(x, str) and re.fullmatch(ID_RE, x) is not None
+  def is_strlist(x, maxn=3):
+      if not isinstance(x, list) or len(x) > maxn: return False
+      if any((not isinstance(i, str)) or i == "" for i in x): return False
+      return len(set(x)) == len(x)
+  def ts_ok(v, now): return is_int(v) and 0 <= v <= now + CLOCK_SKEW
+
+  def validate_emotion(e, now):
+      if not isinstance(e, dict): return False
+      if set(e.keys()) != EMOTION_KEYS: return False          # 严格白名单
+      if not is_id(e["id"]): return False
+      if not (is_int(e["rev"]) and e["rev"] >= 1): return False
+      if not is_str(e["kind"], 32, 1): return False
+      if not (is_num(e["valence"]) and -1 <= e["valence"] <= 1): return False
+      if not (is_int(e["intensity"]) and e["intensity"] in (1,2,3)): return False
+      if not (is_num(e["confidence"]) and 0 <= e["confidence"] <= 1): return False
+      if not is_str(e["cause"], 200): return False
+      if not is_strlist(e["evidence"], 3): return False
+      if not is_strlist(e["recent_msgs"], 3): return False
+      if e["status"] not in ("active","softening"): return False
+      if not isinstance(e["raised"], bool): return False
+      if not (is_int(e["raise_count"]) and e["raise_count"] >= 0): return False
+      if not is_str(e["source"], 64): return False
+      if not is_str(e["decay_source"], 64): return False
+      if not ts_ok(e["since_ts"], now): return False
+      if not ts_ok(e["last_ts"], now): return False
+      if not ts_ok(e["last_decay_ts"], now): return False
+      if not (e["last_decay_ts"] <= e["last_ts"] and e["since_ts"] <= e["last_ts"]): return False
+      return True
+
+  def validate_tombstone(t, now):
+      if not isinstance(t, dict): return False
+      if set(t.keys()) != TOMB_KEYS: return False
+      if not is_id(t["id"]): return False
+      if not is_str(t["kind"], 32, 1): return False
+      if not is_strlist(t["message_keys"], 3): return False
+      if t["message_keys"] != sorted(t["message_keys"]): return False   # 存储规范即排序
+      if not is_str(t["cause_sig"], 60): return False
+      if not ts_ok(t["cleared_ts"], now): return False
+      return True
+
+13.3 三态读取（两把锁共用）
+  def parse_state_list(raw_text, kind, now):
+      if raw_text is None: return [], "VALID"          # MISSING → 空列表，等同合法
+      try: obj = strict_loads(raw_text)
+      except Exception: return None, "CORRUPT_JSON"
+      if not isinstance(obj, list): return None, "CORRUPT_SCHEMA"
+      v = (lambda x: validate_emotion(x, now)) if kind == "emotions" else (lambda x: validate_tombstone(x, now))
+      for it in obj:
+          if not v(it): return None, "CORRUPT_SCHEMA"
+      ids = [it["id"] for it in obj]
+      if len(set(ids)) != len(ids): return None, "CORRUPT_SCHEMA"
+      return obj, "VALID"
+
+  def validate_pair(emotions, tombstones):
+      a = {e["id"] for e in emotions}; t = {x["id"] for x in tombstones}
+      return not (a & t)                           # 有交集 → CORRUPT
+
+  def parse_seq_state(raw_text):
+      if raw_text is None: return "S4", None       # 运行时缺失：禁 NEW（S4/S5）
+      v = raw_text.strip() if isinstance(raw_text, str) else None
+      if v is None or not re.fullmatch(r"0|[1-9][0-9]*", v): return "S2", None
+      return "S1", int(v)
+
+13.4 read_snapshot(now)（调用方持 EMOTION_LOCK；一致性靠锁）
+  def read_snapshot(now):
+      with db() as c:
+          re_ = c.execute("SELECT v FROM state WHERE k='emotions'").fetchone()
+          rt_ = c.execute("SELECT v FROM state WHERE k='emotion_tombstones'").fetchone()
+      emo, se = parse_state_list(re_["v"] if re_ else None, "emotions", now)
+      tom, st = parse_state_list(rt_["v"] if rt_ else None, "tombstones", now)
+      if se != "VALID": return None, se
+      if st != "VALID": return None, st
+      if not validate_pair(emo, tom): return None, "CORRUPT_SCHEMA"
+      active, tomb, _ = build_view(emo, tom, now)
+      dto_a = [model_active_view(e) for e in active]
+      dto_t = [model_tomb_view(t) for t in tomb]
+      snap = Snapshot(status="OK", now=now, active_view=active, tomb_view=tomb,
+                      dto_active=dto_a, dto_tomb=dto_t,
+                      rev_map={e["id"]: e["rev"] for e in active},
+                      fp_active=canonical_active(dto_a), fp_tomb=canonical_tomb(dto_t))
+      return snap, None
+
+13.5 build_view（纯函数；冻结 now；只用传入参数）
+  def age(now, ts): return max(0, now - ts)        # 窗内未来时间戳按 0 处理，不改原值
+  def build_view(raw_emotions, raw_tombstones, now):
+      kept, decay_cleared = apply_time_decay(deepcopy(raw_emotions), now)   # 内部用 age()
+      tomb_view = [t for t in raw_tombstones if age(now, t["cleared_ts"]) < TOMBSTONE_WIN]
+      return kept, tomb_view, decay_cleared
+
+13.6 model_active_view / model_tomb_view（DTO 白名单拷贝）
+  def model_active_view(e):
+      return {"id": e["id"], "rev": e["rev"], "kind": e["kind"], "valence": e["valence"],
+              "intensity": e["intensity"], "confidence": e["confidence"], "cause": e["cause"],
+              "evidence": sorted(e["evidence"]), "recent_msgs": list(e["recent_msgs"]),
+              "status": e["status"], "raised": e["raised"], "raise_count": e["raise_count"]}
+  def model_tomb_view(t):
+      return {"id": t["id"], "kind": t["kind"], "message_keys": sorted(t["message_keys"]),
+              "cause_sig": t["cause_sig"], "cleared_ts": t["cleared_ts"]}
+
+13.7 canonical_active / canonical_tomb（直接基于 DTO，键集合 == DTO 键集合）
+  def canonical_active(dtos):
+      rows = [json.dumps(d, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+              for d in sorted(dtos, key=lambda x: x["id"])]
+      return "\n".join(rows)
+  def canonical_tomb(dtos):
+      rows = [json.dumps(d, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+              for d in sorted(dtos, key=lambda x: x["id"])]
+      return "\n".join(rows)
+
+13.8 snapshot_is_stale（比较第二把锁已算好的 DTO 视图）
+  def snapshot_is_stale(snap, latest_active_dto, latest_tomb_dto):
+      if canonical_active(latest_active_dto) != snap.fp_active: return True, "active"
+      if canonical_tomb(latest_tomb_dto) != snap.fp_tomb: return True, "tomb"
+      return False, None
+
+13.9 validate_model_action（单条）
+  def validate_model_action(a):
+      if not isinstance(a, dict): return False, "bad_action"
+      op = a.get("op")
+      if not isinstance(op, str) or op not in ACTION_KEYS: return False, "unknown_op"
+      if set(a.keys()) != ACTION_KEYS[op]: return False, "bad_action_schema"
+      if op in ("clear","soften","raise","add_existing","ref_tombstone"):
+          if not is_id(a["target_id"]): return False, "bad_target_id"
+      if op in ("ref_tombstone","add_new"):
+          if not is_str(a["kind"], 32, 1): return False, "bad_field"
+          if not (is_num(a["valence"]) and -1 <= a["valence"] <= 1): return False, "bad_field"
+          if not (is_num(a["confidence"]) and 0 <= a["confidence"] <= 1): return False, "bad_field"
+          if not is_str(a["cause"], 200): return False, "bad_field"
+      return True, None
+
+13.10 merge_actions
+  def merge_actions(latest_active, snap_rev, tomb_view, raw_acts, msg_key, now, allow_new):
+      kept = list(latest_active); acted = []; pending = []; dropped = []
+      PRIO = {"clear":5, "soften":4, "raise":3, "add_existing":2}
+      # 1) 单条校验
+      valid = []
+      for a in raw_acts:
+          ok, why = validate_model_action(a)
+          if not ok: dropped.append({"reason": why}); continue
+          valid.append(a)
+      # 2) 分组归并（target 动作）
+      groups = {}
+      for a in valid:
+          if a["op"] in PRIO:
+              tid = a["target_id"]; cur = groups.get(tid)
+              if cur is None or PRIO[a["op"]] > PRIO[cur["op"]]:
+                  if cur is not None: dropped.append({"reason":"conflict_loser","id":tid,"op":cur["op"]})
+                  groups[tid] = a
+              elif PRIO[a["op"]] < PRIO[cur["op"]]:
+                  dropped.append({"reason":"conflict_loser","id":tid,"op":a["op"]})
+              # 相等优先级：同为同 op（schema 无额外参数）→ 等价，忽略重复
+      # 3) 固定顺序执行（内部按 id 升序）
+      by_id = {e["id"]: e for e in kept}
+      for op_name in ("clear","soften","raise","add_existing"):
+          for tid in sorted(k for k,v in groups.items() if v["op"] == op_name):
+              a = groups[tid]; tgt = by_id.get(tid)
+              if tgt is None: dropped.append({"reason":"target_missing","id":tid}); continue
+              if snap_rev.get(tid) != tgt["rev"]: dropped.append({"reason":"rev_mismatch","id":tid}); continue
+              if op_name == "clear":
+                  acted.append(deepcopy(tgt)); kept.remove(tgt); by_id.pop(tid, None)
+              elif op_name == "soften":
+                  tgt["intensity"] = max(1, tgt["intensity"] - 1); tgt["status"]="softening"
+                  tgt["rev"] += 1; tgt["last_ts"] = now
+              elif op_name == "raise":
+                  tgt["intensity"] = min(3, tgt["intensity"] + 1); tgt["raised"]=True
+                  tgt["raise_count"] += 1; tgt["rev"] += 1; tgt["last_ts"] = now
+              elif op_name == "add_existing":
+                  if msg_key in tgt["recent_msgs"]: dropped.append({"reason":"duplicate_msg","id":tid}); continue
+                  tgt["recent_msgs"] = (tgt["recent_msgs"] + [msg_key])[-3:]
+                  tgt["intensity"] = min(3, tgt["intensity"] + 1); tgt["raise_count"] += 1
+                  tgt["rev"] += 1; tgt["last_ts"] = now
+      # 4) ref_tombstone / add_new
+      new_cands = []; seen = set()
+      for a in valid:
+          op = a["op"]
+          if op not in ("ref_tombstone","add_new"): continue
+          if op == "ref_tombstone":
+              t = next((x for x in tomb_view if x["id"] == a["target_id"]), None)
+              if t is not None and msg_key in t["message_keys"]:
+                  dropped.append({"reason":"tombstone_duplicate","id":a["target_id"]}); continue
+              if t is None: dropped.append({"reason":"tomb_expired"})
+              else: dropped.append({"reason":"tomb_ref_not_hit","id":a["target_id"]})
+          if not allow_new: dropped.append({"reason":"new_blocked_seq"}); continue
+          if any(msg_key in x["message_keys"] for x in tomb_view):
+              dropped.append({"reason":"ambiguous_msgkey_hit"})     # 仅诊断，不拦截
+          key = (a["kind"], a["cause"], a["valence"], a["confidence"], msg_key)  # 全标量，可哈希
+          if key in seen: dropped.append({"reason":"duplicate_new_in_batch"}); continue
+          seen.add(key); new_cands.append(a)
+      new_cands.sort(key=lambda a: (a["kind"], a["cause"], a["valence"], a["confidence"]))  # 确定性排序
+      for a in new_cands:
+          if len(kept) + len(pending) >= ACTIVE_MAX: dropped.append({"reason":"active_max"}); continue
+          pending.append(make_pending(a, msg_key, now))
+      return kept, pending, acted, dropped
+
+  def make_pending(a, msg_key, now):
+      return {"kind": a["kind"], "valence": a["valence"], "confidence": a["confidence"],
+              "cause": a["cause"], "evidence": [], "recent_msgs": [msg_key],
+              "status": "active", "raised": False, "raise_count": 0, "rev": 1,
+              "source": "model_new", "since_ts": now, "last_ts": now,
+              "last_decay_ts": now, "decay_source": ""}
+
+13.11 union_records
+  def union_records(decay_cleared, acted_records):
+      by = {}
+      for r in list(decay_cleared) + list(acted_records):
+          if r["id"] in by: raise FinalStateError("clear_record_duplicate_id")
+          by[r["id"]] = r
+      return list(by.values())
+
+13.12 merge_tombstones
+  def derive_cause_sig(cause):
+      c = (cause or "").strip().lower()
+      c = re.sub(r"^[\W_]+|[\W_]+$", "", c)
+      c = re.sub(r"[\W_]+", " ", c)
+      return c[:60]
+  def merge_tombstones(t0, cleared_records, now):
+      old_ids = {t["id"] for t in t0}
+      out = [t for t in t0 if age(now, t["cleared_ts"]) < TOMBSTONE_WIN]   # 过期清理
+      for r in cleared_records:
+          if r["id"] in old_ids: raise FinalStateError("tomb_id_reuse")   # 同 id 已有墓碑（含已过期）→ 不允许
+          out.append({"id": r["id"], "kind": r["kind"],
+                      "message_keys": sorted(list(r["recent_msgs"]))[:3],
+                      "cause_sig": derive_cause_sig(r["cause"]),
+                      "cleared_ts": now})
+      return out
+
+13.13 calculate_final_seq
+  def calculate_final_seq(seq_state, base_seq, pending_new, existing_ids):
+      k = len(pending_new)
+      if k == 0: return base_seq, []
+      if seq_state != "S1": raise FinalStateError("new_without_seq")
+      ids = []
+      cur = base_seq
+      for p in pending_new:
+          nid = "evt_%04d" % cur
+          if nid in existing_ids: raise FinalStateError("seq_conflict")
+          ids.append(nid); cur += 1
+      return cur, ids
+
+13.14 validate_final_state
+  def validate_final_state(final_active, final_tomb, final_seq, old_active, old_tomb, pending_new, cleared_records, seq_state, base_seq, now):
+      a_ids = [e["id"] for e in final_active]; t_ids = [t["id"] for t in final_tomb]
+      if len(set(a_ids)) != len(a_ids): raise FinalStateError("dup_active_id")
+      if len(set(t_ids)) != len(t_ids): raise FinalStateError("dup_tomb_id")
+      if set(a_ids) & set(t_ids): raise FinalStateError("active_tomb_intersect")
+      if len(final_active) > ACTIVE_MAX: raise FinalStateError("active_max")
+      if len(final_tomb) > TOMB_MAX: raise FinalStateError("tomb_max")
+      if "__PENDING__" in a_ids: raise FinalStateError("pending_leak")
+      for e in final_active:
+          if not validate_emotion(e, now): raise FinalStateError("schema_active")
+      for t in final_tomb:
+          if not validate_tombstone(t, now): raise FinalStateError("schema_tomb")
+      old_a = {e["id"] for e in old_active}; old_t = {t["id"] for t in old_tomb}
+      removed = old_a - set(a_ids)
+      tset = set(t_ids)
+      if not removed <= tset: raise FinalStateError("removed_without_tomb")
+      if not ({r["id"] for r in cleared_records} <= tset): raise FinalStateError("cleared_without_tomb")
+      if pending_new and seq_state == "S1":
+          k = len(pending_new)
+          if final_seq != base_seq + k: raise FinalStateError("seq_mismatch")
+          # 新 id 必须都在 [base_seq, final_seq) 且形式正确
+          new_ids = [e["id"] for e in final_active if e["id"] not in old_a]
+          expect = ["evt_%04d" % (base_seq + i) for i in range(k)]
+          if sorted(new_ids) != sorted(expect): raise FinalStateError("new_id_mismatch")
+      json.dumps(final_active, ensure_ascii=False); json.dumps(final_tomb, ensure_ascii=False)
+
+13.15 persist_emotions_tx
+  def persist_emotions_tx(final_active, final_tomb, final_seq, seq_changed, seq_state, base_seq, old_active, old_tomb, pending_new, cleared_records, now):
+      validate_final_state(...)     # 全部断言在写库之前
+      a_json = json.dumps(final_active, ensure_ascii=False, separators=(",", ":"))
+      t_json = json.dumps(final_tomb, ensure_ascii=False, separators=(",", ":"))
+      if seq_changed: s_json = str(final_seq)
+      with db() as c:
+          c.execute("INSERT INTO state(k,v) VALUES('emotions',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (a_json,))
+          c.execute("INSERT INTO state(k,v) VALUES('emotion_tombstones',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (t_json,))
+          if seq_state == "S1" and seq_changed:
+              c.execute("INSERT INTO state(k,v) VALUES('emotion_seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (s_json,))
+          # S2/S4/S5：不写 seq（保留原值/缺失），也不允许 pending_new（上面已 assert）
+      # with db() 异常 → 回滚
+
+13.16 update_emotions()
+  def update_emotions(her_line, my_line, dialog_recent, msg_key):
+      try:
+          _update_emotions_inner(her_line, my_line, dialog_recent, msg_key)
+      except Exception as ex:
+          log("emotion code=update_failed err=%s" % type(ex).__name__)   # 永不阻断主聊天
+
+  def _update_emotions_inner(her_line, my_line, dialog_recent, msg_key):
+      now = int(time.time())                               # A/B：整轮只冻结一次
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion code=lock_timeout_1"); return
+      try:
+          try:
+              snap, err = read_snapshot(now)
+          except Exception:
+              log("emotion code=db_read_failed stage=snap"); return
+          if snap is None:
+              log("emotion code=%s stage=snap" % err); return
+      finally:
+          EMOTION_LOCK.release()
+
+      acts = []; model_ok = False
+      try:
+          # 只传 DTO（白名单拷贝），不传内部字典/snapshot/元数据
+          acts = model_decide_emotions(snap.dto_active, snap.dto_tomb, her_line, my_line, dialog_recent)
+          model_ok = isinstance(acts, list)
+      except Exception:
+          log("emotion code=model_failed"); acts = []; model_ok = False
+
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion code=lock_timeout_2"); return
+      try:
+          try:
+              st_e, e0 = load_emotions_raw()
+              st_t, t0 = load_tombstones_raw()
+              st_s, seq_raw = load_seq_raw()
+          except Exception:
+              log("emotion code=db_read_failed stage=save"); return
+          emo, se = parse_state_list(st_e, "emotions", now)
+          tom, st = parse_state_list(st_t, "tombstones", now)
+          if se != "VALID" or st != "VALID":
+              log("emotion code=%s stage=save" % (se if se != "VALID" else st)); return
+          if not validate_pair(emo, tom):
+              log("emotion code=corrupt_schema stage=save"); return
+          seq_state, base_seq = parse_seq_state(seq_raw)
+          latest_active, latest_tomb, decay_cleared = build_view(emo, tom, now)   # E/F：只算一次
+          latest_dto_a = [model_active_view(e) for e in latest_active]
+          latest_dto_t = [model_tomb_view(t) for t in latest_tomb]
+          stale, why = snapshot_is_stale(snap, latest_dto_a, latest_dto_t)
+
+          allow_new = (seq_state == "S1")
+          pending = []; acted = []; dropped = []; final_active = latest_active
+          if model_ok and stale:
+              dropped.append({"reason":"snapshot_stale","source":why})
+              log("emotion code=snapshot_stale source=%s" % why)
+          elif model_ok:
+              final_active, pending, acted, dropped = merge_actions(
+                  latest_active, snap.rev_map, latest_tomb, acts, msg_key, now, allow_new)
+
+          cleared = union_records(decay_cleared, acted)          # 可能抛 FinalStateError
+          final_tomb = merge_tombstones(tom, cleared, now)
+          existing_ids = {e["id"] for e in emo} | {t["id"] for t in tom} | {t["id"] for t in final_tomb}
+          final_seq, new_ids = calculate_final_seq(seq_state, base_seq, pending, existing_ids)
+          if new_ids:
+              for p, nid in zip(pending, new_ids):
+                  e = dict(p); e["id"] = nid; final_active.append(e)
+          seq_changed = bool(new_ids)
+          validate_final_state(final_active, final_tomb, final_seq if seq_changed else base_seq,
+                               emo, tom, pending, cleared, seq_state, base_seq, now)
+          persist_emotions_tx(final_active, final_tomb, final_seq, seq_changed, seq_state,
+                              base_seq, emo, tom, pending, cleared, now)
+      except FinalStateError as ex:
+          log("emotion code=final_validate_failed why=%s" % ex); return
+      except Exception:
+          log("emotion code=persist_failed"); return
+      finally:
+          EMOTION_LOCK.release()
+
+13.17 锁/异常/回滚路径汇总
+- 第一把锁 acquire 失败 return（未持有）；持锁后 try/finally 必释放，try 内所有 return 触发 finally。
+- 模型锁外，无锁。
+- 第二把锁同上；验证/合并/序列化/写库在 try 内；FinalStateError 或任意异常 → 日志并 return，finally 释放。
+- persist 在 with db() 内执行；任何异常自动回滚，三个 key 同成同败。
+- 所有代码路径不向 update_emotions 外层抛异常。
+
+==============================================================
+十四、新增测试方案与验收（只设计，不执行；每项：初始/步骤/预期/不变量/验收）
+==============================================================
+一、MISSING 三态
+T1 三 key 全缺失、但 seq 已受控写 0：初始 state 无 emotions/tombstones，seq="0"。
+  步骤：第一次 update_emotions 含一条 add_new。预期：两把锁都把 MISSING 当空列表；分配 evt_0000、seq=1，emotions/tombstones/seq 一并写入。不变量：MISSING=空、seq 唯一水位。验收：三个 key 正确落库，无错误码。
+T2 仅 emotions 缺失、tombstones 非空、seq=5：预期正常继续；新 id evt_0005；旧墓碑保留且不重写。验收：tombstones 原内容逐字节保留（除过期清理）。
+T3 仅 tombstones 缺失、emotions 非空：预期正常，新墓碑从 cleared 生成，emotions 保留。
+T4 emotions CORRUPT + tombstones 缺失：预期整轮暂停，不写任一 key，原文不变，日志 corrupt_json/corrupt_schema。
+T5 emotions 缺失 + tombstones CORRUPT：同上暂停。
+T6 两把锁状态一致：注入「第一把锁看到缺失、第二把锁仍是缺失」→ 两次都 VALID 空，不出现第一把锁过第二把锁拒。
+T7 三 key 全缺失且无受控初始化：预期 S4 禁 NEW（add_new 被 new_blocked_seq 丢弃），可保存衰减/过期清理（写 emotions/tombstones），不写 seq；不扫描猜号。
+二、模型输入与投影
+T8 修改 source/since_ts/last_ts/last_decay_ts/decay_source（各自独立，保持衰减视图强度不变）：预期 DTO 不变 → 不 stale；断言 DTO 键集合 == 投影键集合且不含这五个字段。
+T9 同样字段变化且导致衰减视图 intensity 变化：预期投影变 → stale。
+T10 DTO 泄漏检查：断言喂给 model_decide_emotions 的序列化文本中不含 source/since_ts/last_ts/last_decay_ts/decay_source 字符串。
+T11 投影字段集合 == DTO 字段集合（12 与 5）自动比对测试。
+三、recent_msgs 顺序
+T12 ["a","b","c"] 与 ["c","b","a"]：预期投影不同 → stale=True（顺序有淘汰语义）。
+T13 顺序相同、仅 evidence 或 message_keys 换序：预期 DTO 排序后投影相同 → 不 stale（无序字段）。
+T14 加入 "d" 后各自淘汰：A 组应保留 ["b","c","d"]，B 组保留 ["b","a","d"]；断言按新规则执行。
+四、动作确定性
+T15 同目标 [raise, add_existing] 与 [add_existing, raise]：预期均为 raise 胜（固定全序），结果一致。
+T16 同目标 [clear, soften] 反序：clear 胜，另一条 dropped(conflict_loser)。
+T17 同目标两条 raise / 两条 add_existing：等价，只执行一次。
+T18 同目标同 op 带额外参数（如 {"op":"raise","target_id":"evt_0001","x":1}）：该条 schema 拒；不影响同批合法动作。
+T19 不同目标动作随机排列（含 clear/add_new）：逐条按 target_id 分组、组内固定顺序，结果与排列无关。
+五、严格字段白名单
+T20 emotion/tombstone 增加未知字段：CORRUPT_SCHEMA 整轮暂停。
+T21 model_action 增加未知字段/缺字段：该条拒，其他动作照常。
+T22 pending_new 内部含未知字段（构造测试）：validate_final_state 抛 schema_active → 不写库。
+T23 内部字段进入模型 DTO（人为构造）：单元断言失败（测试本身即发现）。
+六、cause_sig
+T24 正常清除：emotion.cause="她提到别人陪她打游戏。" → 墓碑 cause_sig=="她提到别人陪她打游戏"（规范化截断 60）。
+T25 cause 为空：cause_sig==""，墓碑合法。
+T26 旧墓碑再遇：保留原 cause_sig 不改写（且同 id 重用会触发 tomb_id_reuse）。
+T27 两个不同 ID 相同 cause_sig：不得合并（各自两条墓碑）；断言去重逻辑不看 cause_sig。
+七、seq
+T28 seq=0 分配一个：evt_0000、seq=1。
+T29 连续三个：evt_0000..evt_0002、seq=3。
+T30 事务失败回滚：三 key 回滚，seq 保持旧值。
+T31 seq=3 但 active 已有 evt_0003：calculate_final_seq 抛 seq_conflict → 不写、不跳号、不覆盖。
+T32 seq=3 但 tombstone 已有 evt_0003：同上。
+T33 重启：从 state 读 seq 继续。
+T34 seq 损坏（"abc"/""）：S2 禁 NEW，保留原值不写 seq；emotions/tombstones 更新可保存。
+T35 seq 缺失运行时：S4 禁 NEW，不写 seq。
+八、时间戳
+T36 正常 ts 通过。
+T37 last_ts=now+100（窗内）：通过；衰减按 0 处理；存储原值不被修改。
+T38 last_ts=now+301：CORRUPT_SCHEMA 整轮暂停。
+T39 cleared_ts=now+100（窗内）：视为未过期；now+301：CORRUPT。
+T40 last_decay_ts>last_ts：CORRUPT。
+T41 时钟回拨 120s：窗内钳 0；回拨 400s：超窗 CORRUPT。
+T42 时间前跳 1 天：衰减/过期正常计算。
+T43 毫秒时间戳（~1.7e12）：超窗 → CORRUPT。
+九、动作 schema
+T44 未知 op / 缺字段 / 多字段 / 越界 valence / 非法 target_id：单条拒，其他动作正常。
+T45 模型动作含 list 值（如 kind=["a"]）→ schema 拒（类型不符），不产生不可哈希异常。
+T46 模型返回非 list（dict/str/None）→ model_failed，仍保存衰减与过期清理。
+T47 单条损坏不影响其他：同批 3 条，1 条坏，2 条执行。
+T48 重复 add_new 同内容 → 只建一条 duplicate_new_in_batch；不同内容同消息 → 建两条。
+十、清除与墓碑
+T49 同 id 同时出现在 decay_cleared 和 acted_records（构造）→ union_records 抛错 → 整轮不写。
+T50 同 id 重复 clear（同批重复动作）→ 去重成一次。
+T51 已有墓碑：不重置 cleared_ts、不重写 message_keys/cause_sig（同 id 新记录会 tomb_id_reuse 中止）。
+T52 过期墓碑：now-cleared_ts≥WIN → 过滤掉；其 id 不回收到 seq，未来不复用。
+T53 删除 active 但无墓碑（人为构造 cleared 缺失）→ validate_final_state 抛 removed_without_tomb → 不写。
+T54 墓碑 message_keys 排序且 ≤3。
+十一、提交前校验
+T55 新 id 与旧 active 冲突 → seq_conflict 中止。
+T56 新 id 与旧 tomb 冲突 → seq_conflict 中止。
+T57 最终 active 重复 id / tomb 重复 id / 交集 → FinalStateError，不写。
+T58 final_active > ACTIVE_MAX / final_tomb > TOMB_MAX → 中止。
+T59 "__PENDING__" 泄漏 → 中止。
+T60 JSON 序列化失败（构造异常对象）→ 中止、不写。
+T61 写库中途注入异常（写 emotions 后抛错）→ with 回滚，三 key 全不变（无部分提交）。
+验收总则：全部通过；错误码日志完备且不含用户对话原文；任何失败路径主聊天正常返回。
+
+==============================================================
+十五、不变量清单
+==============================================================
+第 1–38 条（第八至十四轮）全部保留，不退化。
+本轮新增 39 起：
+39. emotions/tombstones 的 MISSING 在两把锁均视为合法空列表；CORRUPT 一律整轮暂停；二者严格区分，互相不得转换。
+40. 模型输入只接收 DTO 白名单拷贝，DTO 字段集合与 stale 投影字段集合完全一致（active 12、tomb 5）；内部元数据 [source, since_ts, last_ts, last_decay_ts, decay_source] 永不进入模型上下文。
+41. recent_msgs 保留顺序且顺序参与投影比较；evidence、tombstone.message_keys 为无序集合并统一排序。
+42. 所有对象（持久化 emotion/tombstone、内部衰减视图、模型 DTO、model_action、pending_new、最终提交对象）一律严格字段白名单：实际键集合必须等于期望键集合，未知/缺失即拒。
+43. 同目标动作归并使用固定全序 clear > soften > raise > add_existing；不依赖数组/字典/随机顺序；不同目标互不影响。
+44. tombstone.cause_sig 只由 emotion.cause 经确定性规范化截断派生，不新增 emotion 字段入持久化；cause_sig 仅参考，永不参与身份/去重/合并判断。
+45. emotion_seq 语义唯一为 next available（下一个可用序号），初始值 0（受控部署写）；分配公式 id="evt_%04d"%seq 后 seq+=1；不得混用 last_used 语义。
+46. 新 ID 只来自可读 seq；新 ID 与既有 active/tombstone 任何 id 冲突时停止 NEW 并整轮不提交，不跳过、不猜、不覆盖、不复活。
+47. 时间戳统一 Unix 秒；允许 now+CLOCK_SKEW(300s) 的未来容忍窗且只在计算中按 0 时长处理，不改写原值；超窗即 CORRUPT。
+48. 同一轮 only one now：read_snapshot/build_view/apply_time_decay/merge_tombstones 全部只用传入 now，不重新取系统时间。
+49. model_action 每种 op 有独立严格 schema；单条非法只丢单条，不影响同批其他动作与本轮衰减保存；模型返回非 list 视为 model_failed。
+50. 清除记录唯一键 id、唯一来源（decay_cleared 与 acted copy）；任何被移除 active 必须在同一事务生成且仅生成一条墓碑，且该墓碑不得覆盖/改写已有墓碑。
+51. 事务写入前必须通过 validate_final_state 全部断言（唯一性、不相交、无临时 id、全量 schema、移除必有墓碑、seq 与分配一致、可序列化），任一失败不写任何 key。
+52. 每轮第二把锁只算一次 latest 衰减视图并同时用于 stale 比较与 merge_actions（保留第 32 条）。
+
+==============================================================
+十六、仍然存在的限制与风险
+==============================================================
+1. 进程外/人工写入不受 EMOTION_LOCK；默认 sqlite3 两条 SELECT 非同一读事务（此前已明确）。
+2. 窗口期/未来时间戳的处理是容忍近似：窗内按 0 处理不代表真时间正确，依赖时钟基本正常；窗值 300s 需在编码时结合实际并发与 NTP 策略确认。
+3. CLOCK_SKEW 窗口内若另一线程写入了「更晚 now」的 last_ts，当前线程会把它当未来但合法并做 0 衰减；下一轮（now 更大）时正常衰减，不影响一致性，只可能延后一轮衰减生效。
+4. 「墓碑自然过期被清理后，同 id 又出现在 active」无法在无历史水位表的前提下事后检测；只能依赖 seq 单调不后退在正常路径避免，属于数据被外部破坏时的已知不可检测点。
+5. recent_msgs 顺序语义依赖「[-3:] 最新在末尾」约定，本轮已在 schema 与投影固定；若编码时改变淘汰策略需同步修订。
+6. 严格白名单会使任何历史旧格式/带额外字段的数据直接 CORRUPT 暂停；部署前必须确认无旧数据或做受控迁移。
+7. 模型能力相关（同事件/同主题辨别、墓碑引用可靠性）仍待实测；schema 只保证结构，不保证判断质量。
+8. 模型动作 schema 的字段命名（op/target_id/kind/valence/confidence/cause）需编码阶段与模型提示词对齐，属待核实。
+9. 其余沿用：无全局消息表导致「同消息重复 NEW vs 另一合理事件」不可判定；单进程边界；SQLite 隐式事务待压测。
+
+==============================================================
+十七、四类区分（已核实源码 / 此前设计 / 本轮新增设计 / 待编码阶段核实）
+==============================================================
+【已核实源码】server.py 无情绪系统实现；state k/v（87）、state_get/set（639–645）、db() 默认（75–78）、仅旧 state "mood"（5914/5927/6401/7160）。
+【此前设计（第八至十四轮）】emotions/emotion_tombstones/emotion_seq 三 key、EMOTION_LOCK、update/sweep 等函数；ID=evt_%04d；seq=下一个可用序号、初始 0（受控部署）；S1–S5 状态表；cause_sig=normalize(cause) 截断且仅参考；recent_msgs 追加淘汰 [-3:]；墓碑字段与 TOMBSTONE_WIN；ACTIVE_MAX；stale 投影；冻结 now；模型锁外；失败不阻断主聊天。
+【本轮新增设计】MISSING 双锁统一函数与状态表；模型 DTO（12/5）与投影同构；recent_msgs 保序、evidence/message_keys 排序；固定全序 clear>soften>raise>add_existing 与分组去重；全部 schema 严格 exact-keys 白名单；ID 正则改为 evt_ 形式；cause_sig 确定性派生函数；seq 分配公式修正与 seq_conflict 检查；CLOCK_SKEW=300 时间窗规则；model_action 各 op schema；union_records/merge_tombstones 闭环；validate_final_state 全部断言；不变量 39–52；测试 T1–T61。
+【待编码阶段核实】提示词/模型输出字段名与本轮 schema 是否一致；CLOCK_SKEW 取值；TOMB_MAX 取值；sqlite3 并发行为；是否存在旧格式情绪数据；recent_msgs 顺序是否需要暴露给模型（本轮 DTO 保序暴露）。
+
+==============================================================
+最终声明
+==============================================================
+- 本轮仅完成设计审查。
+- 未修改代码、数据库、提示词、记忆或线上配置。
+- 未执行测试。
+- Phase 2 情绪系统仍未获授权实施。
+- 第十五轮设计完成不代表获得实施授权。

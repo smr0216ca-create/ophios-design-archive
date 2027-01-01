@@ -1,0 +1,196 @@
+Ophios（玄逸）情绪系统 · Phase 2 设计冻结与实施准备报告
+
+日期：2027-01-02
+依据：第十九轮设计修订稿（最终确认版，2027-01-02）
+性质：实施前准备与源码核对。未修改任何代码、数据库、提示词、记忆或线上配置；未部署；未执行测试；未获 Phase 2 实施授权。
+
+结论：Phase 2 核心设计已冻结。不再生成第二十轮设计修订稿。当前处于实施准备阶段，等待用户明确授权后才能开始实施。
+
+========================================================================
+一、冻结确认
+========================================================================
+- 冻结基线：《Ophios（玄逸）情绪系统 · 第十九轮设计修订稿（纯设计，未实施）》最终确认版（含第十八轮六项阻塞修复、第十九轮两个 ID 修复、validate_emotion 的 status 类型检查、T156）。
+- 冻结范围：情绪系统 Phase 2 的数据结构、状态机、动作语义、时间戳/衰减、墓碑、seq/ID、事务边界、异常隔离、测试要求。
+- 冻结后规则：不再开设计修订轮次；发现的问题按「编码阶段核实」或「实施测试阶段验证」登记，只有出现会导致数据损坏或运行错误的确定事实时才回到设计确认（需用户同意）。
+- 冻结 ≠ 授权：未经用户明确授权，不写代码、不改数据库/提示词/记忆/配置、不部署、不执行测试。
+
+========================================================================
+二、最终冻结内容汇总
+========================================================================
+2.1 持久化结构（state 表，三个 key，同一事务）
+- state 表既有结构（【已核实源码】server.py:88 `CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT)`）。
+- key "emotions"：JSON 数组，每条 17 字段——
+  {id, rev, kind, valence, intensity, confidence, cause, evidence, recent_msgs, status, raised, raise_count, source, since_ts, last_ts, last_decay_ts, decay_source}
+- key "emotion_tombstones"：JSON 数组，每条 5 字段——
+  {id, kind, message_keys, cause_sig, cleared_ts}
+- key "emotion_seq"：十进制整数字符串，语义为「下一个可用序号」，初始由受控部署写入 "0"；缺失/损坏时禁止新建（NEW），运行时不补写。
+- 不新增表、不新增字段、不新增 state key 以外的持久化机制。不写 facts、不写长期人格。
+
+2.2 字段规则（冻结 schema）
+- id：^evt_(0[0-9]{3}|[1-9][0-9]{3,})$；永不复用。
+- rev：int ≥1；kind：str 1–32；valence：number ∈[-1,1]；intensity：int ∈{1,2,3}；confidence：number ∈[0,1]；cause：str ≤200。
+- evidence：list[str]，≤3，每项 1–64 字符、去空白不变、不重复、无序；语义 = 事件创建来源，仅 add_new 时写 [msg_key] 或 []，之后不追加。
+- recent_msgs：list[str]，≤3，同约束，保序，记录成功作用于该事件的消息键，用于消息去重。
+- status ∈ {"active","softening"}（先判 str 再判枚举）；raised：bool；raise_count：int ≥0；source：str ≤64。
+- since_ts / last_ts / last_decay_ts：int ≥0；since_ts ≤ last_ts；since_ts ≤ last_decay_ts；不要求 last_decay_ts ≤ last_ts；全部 ≤ now+CLOCK_SKEW（窗口校验）。
+- decay_source：str ≤64，v1 固定 "decay_v1"。
+- tombstone：id、kind、message_keys（≤3、升序存储、选取按 recent_msgs 保序末尾 3 个）、cause_sig（≤64，由 cause 规范化截断）、cleared_ts int ≥0。无 evidence。
+
+2.3 核心规则（冻结）
+- 时间戳：since_ts=创建时刻永不变；last_ts=最近语义变更；last_decay_ts=衰减记账进度；计时只用每轮唯一冻结 now=int(time.time())，全链路参数传递。
+- 衰减：DECAY_PERIOD_SEC=21600、DECAY_STEP=1；elapsed=now-last_decay_ts；elapsed≤0 原样返回；steps=elapsed//PERIOD；steps=0 不写；降 intensity=steps*STEP，归零→墓碑；推进 last_decay_ts=旧+steps*PERIOD（保留余数）；不改 last_ts/rev/since_ts/decay_source；strengthen/soften 后 last_decay_ts 重置为 now。
+- 常量：CLOCK_SKEW=300（经验常量）、HARD_TIMEOUT_SEC=60、BUDGET_SEC=60、ACTIVE_MAX=32、TOMBSTONE_WIN=2592000、RECENT_CAP=3。
+- 动作 op：clear / soften / strengthen / ref_tombstone / add_new；raise、add_existing 作废。同目标唯一动作，优先级 clear > soften > strengthen，高优先级被拒**不回退**，低优先级记 DROPPED_BY_PRIORITY。
+- msg_key：由系统注入（模型 schema 无此字段）；strengthen/soften/clear 成功提交后写入 recent_msgs（保序 [-3:]）或 tombstone.message_keys；只在事务提交成功后算消耗；被拒/stale/超时/模型失败/事务失败均不消耗；add_new 不做历史全局拦截。
+- ref_tombstone 永不降级 NEW：命中墓碑 message_keys→SKIPPED_DUPLICATE；存在未命中→REJECTED(tomb_ref_not_hit)；不存在/过期→REJECTED(tomb_not_found_or_expired)。
+- 结果分类：APPLIED / SKIPPED_DUPLICATE / REJECTED / DROPPED_BY_PRIORITY；轮状态：OK / STALE / MODEL_FAILED / CALL_TIMEOUT / CALL_BUDGET_EXCEEDED / CORRUPT / VALIDATION_FAILED / TX_FAILED / ERROR。
+- 诊断：{op,target_id,reason,category} exact keys，按全字段排序，相同聚合 count；仅单轮去重；不含用户原文、cause/evidence/snippet。
+- 三态：key_source ∈ {MISSING, PRESENT}；content_status ∈ {null, VALID, CORRUPT_JSON, CORRUPT_SCHEMA}；CORRUPT 整轮暂停、不写任何情绪 key、不降级为 MISSING；两把锁同一解析契约。
+- 锁与事务：单进程 EMOTION_LOCK（threading.Lock）两把锁；模型调用在锁外；三 key 同一事务 BEGIN IMMEDIATE → 写 emotions → emotion_tombstones → emotion_seq（seq 为 None 时不写）→ COMMIT；任何异常 ROLLBACK。
+- stale：第二把锁只算一次 latest 衰减视图；比较规范化投影（active 12 字段 + tomb 5 字段，recent_msgs 保序）；stale 命中整批动作作废、仍落衰减与过期清理。
+- 失败隔离：任何异常被 update_emotions 捕获，返回状态，不阻断主聊天。
+
+2.4 关键函数（冻结伪代码见第十九轮第十三节及第十八/十九轮修订）
+- 纯函数：strict_loads、parse_state_list、normalize_state_list、parse_seq_state、validate_emotion、validate_tombstone、validate_timestamp_window、apply_time_decay、build_view_full、snapshot_is_stale、canonical/proj、validate_model_action、sanitize_actions、deterministic_group_actions、new_candidate_dedup、merge_actions、mk_tomb、merge_tombstones、assign_ids、calculate_final_seq、validate_final_state、derive_cause_sig、aggregate_diag、build_model_inputs。
+- 带副作用：read_snapshot（读库、锁内）、persist_emotions_tx（写库、事务）、update_emotions（入口编排）、model_call_adapter（异常归一）、log_actions（日志）。
+
+2.5 测试要求
+- T1–T156 全部作为验收测试（设计已定义，未执行）：三态契约、时间戳/衰减、消息去重、动作冲突、墓碑引用、诊断确定性、历史格式、模型超时、显式参数、ID/seq、status 类型。
+- 验收：最终三个 state key 逐字段等于预期；返回 status 正确；日志字段 ⊆ {op,target_id,reason,category,count}；所有异常路径不抛到主流程。
+
+========================================================================
+三、实施前必须核实事项（编码阶段核实）
+========================================================================
+本节部分已做只读源码核对（2027-01-02 以 doubao-deploy 只读拉取 /opt/ophios/server.py、extras.py 查看，未改动）。
+
+V1 底层模型客户端是否支持「总」硬超时 —— 【已核实源码：当前不满足，需改造】
+- server.py:1864 brain_chat_tools() 用 urllib.request.urlopen(req, timeout=120)，最多循环 4 轮工具调用；timeout 是单次阻塞操作超时，不是整个请求总耗时上限；多轮工具时总耗时可达 4×120s 以上。
+- 结论：现状不能直接保证「总等待 ≤60s」。编码阶段需二选一：(a) 使用底层 socket/HTTP 客户端自身可设的总超时（标准库没有直接的总超时参数，需评估）；(b) 若做不到总超时，按设计标记该能力【尚未解决】，不得宣称硬超时成立，并可退回只用「调用预算 CALL_BUDGET_EXCEEDED」先上线（需用户确认）。禁止用线程强杀。
+- 另：情绪提取若单独发起一次模型调用，需走同一个 model_call_adapter，timeout=60。
+
+V2 CLOCK_SKEW=300 —— 经验常量，实施测试阶段观察；超出窗口判 CORRUPT 并记日志，不擅改。
+
+V3 msg_key 格式与各入口一致性 —— 【已核实源码：消息主键为 messages.id 自增整数】
+- server.py:84 messages(id INTEGER PRIMARY KEY AUTOINCREMENT, role, text, ts, pushed)，另有 source 字段标注来源（web/qq/sky 等）。
+- 建议 msg_key 统一为 "msg_<id>"（≤64 字符）；但需核实：QQ 桥、光遇(sky)、主动消息、语音/图片消息是否都走同一 save_msg 并都有 id；用户消息与 AI 回复的 msg_key 都要定义（AI 回复 id 可作为 evidence/recent 的对照来源，但本设计只存用户侧触发的 msg_key 亦可，需编码时定死一个规则并写测试）。未定死前标记【待编码阶段核实】。
+
+V4 现有数据库状态及兼容性 —— 只读检查
+- 需在服务器上只读执行（管理员/运维）：
+  SELECT k, length(v) FROM state WHERE k IN ('emotions','emotion_tombstones','emotion_seq');
+- 预期三行均不存在（代码从未写过）。若存在：按第十七轮边界暂停，不自动迁移、不自动转换旧 evidence 对象，报用户单独授权。
+- 现有 state 表是 k/v TEXT，可直接复用，无需迁移表结构。
+
+V5 数据库事务与进程锁的实际实现方式 —— 【已核实源码】
+- db()（server.py:74）：sqlite3.connect(DB_PATH, timeout=10)，row_factory=Row，未设 isolation_level（默认 deferred，隐式事务，`with db() as c:` 退出时提交）。
+- state_get（639）：`with db() as c: SELECT v FROM state WHERE k=?`；state_set（645）：`with db() as c: INSERT ... ON CONFLICT(k) DO UPDATE`。
+- 服务并发：ThreadingHTTPServer（server.py:34、9465），单进程多线程，每个请求一个线程；后台还有 proactive_loop/asr_warm/ntfy_inbox_loop 等线程（9456–9458）。→ 单进程多线程与设计假设一致，EMOTION_LOCK 用 threading.Lock 即可覆盖。
+- 实施要求：persist_emotions_tx 不能用 state_set()（每次新连接、自动提交），必须新建单连接、isolation_level=None、BEGIN IMMEDIATE、三条 upsert 后 COMMIT/ROLLBACK；读用 state_get 可以但两次锁之间需确保读的是已提交值（sqlite 默认 READ COMMITTED 行为下每次 SELECT 新快照，可行）。
+- 注意 sqlite 写锁与 timeout=10：BEGIN IMMEDIATE 可能等锁 10s，需设置合理 busy timeout 并计入异常隔离。
+
+========================================================================
+四、当前源码与冻结设计差异（需修改文件、函数、预估范围）
+========================================================================
+4.1 现状盘点（【已核实源码】，2027-01-02）
+- /opt/ophios/server.py：9465 行；无任何 emotions / emotion_tombstones / emotion_seq / EMOTION_LOCK / emotion 模块引用；仅有旧 state "mood"（5914、5927）与通用 state_get/state_set、db()。
+- /opt/ophios/extras.py：1002 行；为附加接口模块（含 /api/designs 等），无情绪逻辑。
+- 其他文件：memory.py、brain.py、learning.py 等均无情绪系统实现（上一轮已核实无 emotions key 读写）。
+- 结论：情绪系统需要新增模块并从聊天主流程挂接；不是改已有函数，而是加新文件 + 少量挂接点。
+
+4.2 需要新增
+| 文件 | 内容 | 预估 |
+|------|------|------|
+| /opt/ophios/emotion.py（新） | 冻结设计的全部纯函数 + 存储函数 + update_emotions + model_call_adapter + 日志；常量；EMOTION_LOCK | 约 650–850 行（含注释） |
+| /opt/ophios/emotion_prompt.py 或常量段（可并入 emotion.py） | 情绪提取模型提示词与输出 schema 说明（动作 op、字段、短 JSON） | 约 60–120 行文本 |
+| tests/test_emotion.py（本地，不上线） | T1–T156 的 pytest 用例 + 内存/临时 sqlite | 约 900–1300 行 |
+
+4.3 需要修改（挂接点，均为小改）
+| 文件 | 位置/函数 | 改动 | 预估 |
+|------|-----------|------|------|
+| server.py | 导入区 | import emotion（延迟导入+try 包裹，避免导入失败拖垮主服务） | 2–4 行 |
+| server.py | 主聊天回复保存后（web /api/chat：约 9418–9423，`save_msg("ai", ...)`、`maybe_extract()` 附近） | 调用 emotion.update_emotions(msg_key=..., model_caller=...)；必须 try/except 全包，异常只记日志不抛；是否同步调用需按 V1 结论确定，本轮不改架构（若同步，最长等待受 timeout 限制） | 6–12 行 |
+| server.py | 其他回复出口（主动消息 6304/6358/6390、push 流水线 6476、另一聊天流 6920/6934、7064、8316、sky 8974/8976 等，共约 8–10 处 save_msg("ai")） | 需要一个统一「回复已落库」助手，把 emotion 调用集中一处，避免每处复制；若第一版只接 web /api/chat 主路径，需在报告/配置中明确范围，其余路径登记后续 | 每处 1–3 行，或集中 1 个函数 10–20 行 |
+| server.py | 新增独立情绪模型调用函数（约 1 个） | 构造输入 DTO（snapshot view 衰减视图）→ model_call_adapter 调模型（timeout=60）→ 解析 JSON → sanitize；复用 brain DEEPSEEK_* 配置 | 30–50 行 |
+| server.py | init_db() 之后 | 不改表；可选：只读检查 emotions keys 是否不存在，不做自动写；seq=0 的受控写入走独立管理员脚本（不在运行时） | 0–5 行（或独立脚本 /opt/ophios/scripts/emotion_init.py） |
+| server.py | 日志 | 复用 log()；日志字段仅 op/target_id/reason/category/count/status | 0 行新函数 |
+
+4.4 不需要修改
+- extras.py、memory.py、brain.py：无改动（除非后续需要新 HTTP 接口，本轮不需要）。
+- 数据库表结构：不改；不新增表/列。
+- 提示词：主聊天 brain.SYSTEM 不改；新增的是情绪提取独立提示词（只给情绪模型用）。
+
+4.5 预计实施范围
+- 新增 1 个核心模块 + 1 个测试文件；server.py 约 50–90 行挂接（含统一助手）；总规模约 800–1000 行新代码 + 1000 行测试。
+- 分两步交付：第一步 web /api/chat 主路径接入；第二步覆盖主动消息/QQ/sky 等其余入口（若第一步验证稳定）。
+
+========================================================================
+五、Phase 2 实施计划（需用户授权后才开始）
+========================================================================
+前提：用户明确授权 Phase 2 实施后执行；当前仅计划。
+
+阶段 0：只读核对与备份（0.5 天）
+- 配置受限部署账号，备份 DB：复制 /opt/ophios/ophios.db 到 /opt/ophios/backups/ 并记录时间戳；记录 state 表现状（尤其三 key 与 mood）。
+- 只读检查 V4 三 key；若不存在，走受控初始化：由管理员写入 emotion_seq="0"（不写 emotions/tombstones，读取时按 MISSING 处理）。
+- 确认底层模型超时能力（V1），与用户确认若无法总超时则采用 CALL_BUDGET_EXCEEDED 先行（登记为限制）。
+
+阶段 1：纯函数模块 + 单元测试（2–3 天）
+- 实现 emotion.py 的纯函数（解析/校验/时间戳/衰减/动作归并/诊断/ID/最终校验）。
+- 实现 tests/test_emotion.py 覆盖 T1–T156；本地全通过后才进入下一步。
+- 编码同时核对每条不变量 1–96 是否由代码保证（映射表）。
+
+阶段 2：存储与事务（1 天）
+- 实现 read_snapshot / persist_emotions_tx（单连接 BEGIN IMMEDIATE、三 key 同事务、seq 为 None 不写）。
+- 在测试库做故障注入：COMMIT 失败、ROLLBACK 失败、并发线程读写、锁等待超时。
+
+阶段 3：模型调用与入口（1–2 天）
+- 实现情绪提取调用与 model_call_adapter（异常白名单归一到 HardTimeoutError）。
+- 接入 web /api/chat 回复落库后；用 try/except 包裹；先以环境变量开关（如 OPHIOS_EMOTION=0 默认关闭）控制启用，不改 state 表。
+- 观察日志（只用脱敏字段），验证不阻断主聊天、不拖慢正常回复。
+
+阶段 4：灰度与验收（1–2 天）
+- 小流量启用（仅 web 入口），连续观察若干天：衰减、墓碑、seq 递增、无异常日志。
+- 逐步接入其余回复出口并重复观察。
+- 全部验收项通过后交付，版本记录写入档案。
+
+========================================================================
+六、回滚方案
+========================================================================
+1. 开关回滚：OPHIOS_EMOTION=0 关闭入口调用，情绪系统不运行，主聊天照常；三 key 保留数据不动。
+2. 数据回滚：部署前备份的 ophios.db 副本可在停服后还原；或仅按时间点导出三 key 备份（state 表 SELECT k,v）恢复。
+3. 代码回滚：ophios-deploy 每次部署自动生成 /root/deploy-backups/<时间戳>/ 备份，可回退到上一版；本次任何 server.py 改动都通过该机制留底。
+4. 冲突止损：若发现 seq/ID 异常或校验失败，停止入口调用；禁止手工修 seq 或删墓碑绕过（按设计：冲突即拒绝提交）。
+5. 已写入情绪数据的处置：按用户确认可整体删除三 key（回到未启用前），或保留备份后删除；删除属于运维操作，需单独授权。
+
+========================================================================
+七、验收标准
+========================================================================
+A. 功能验收
+- T1–T156 全部通过（本地/测试环境；测试不写线上库）。
+- 正常对话后：emotions 出现按规则的条目；strengthen/soften/clear 的去重、优先级、墓碑、衰减符合设计；emotion_seq 单调递增且等于已用最大号+1。
+- 无 NEW 的轮次 seq 不变；seq 缺失时 add_new 被拒且不补写。
+B. 安全与隔离验收
+- 情绪系统任何异常（模型异常、超时、事务失败、schema 损坏、校验失败）都不阻断主聊天，回复照常返回。
+- CORRUPT 时三 key 不被覆盖；日志只含白名单字段，不含用户原文/cause/evidence/snippet。
+- active 与 tombstone ID 无交集；ID 不复用；墓碑 message_keys ≤3 按规则选取。
+C. 性能与体验验收
+- 主聊天回复时延增量在可接受范围（若同步模型调用，最长不超过约定超时；建议由用户确认可接受上限）。
+- 并发请求下 EMOTION_LOCK 不出现死锁；无进程外写入（已知限制）。
+D. 发布验收
+- 有部署备份、可一键开关关闭、回滚步骤已在测试环境演练。
+- 实施记录（改了什么文件/函数/行数、测试结果、观察日志）写入设计档案。
+
+========================================================================
+八、非阻塞登记（不再开设计轮次）
+========================================================================
+编码阶段核实：V1 底层总超时能力；V3 msg_key 各入口统一规则；V4 线上三 key 是否存在；V5 事务实现细节；旧 evidence 是否存在。
+实施测试阶段验证：CLOCK_SKEW=300 实际表现；DECAY_PERIOD_SEC/DECAY_STEP/ACTIVE_MAX/TOMBSTONE_WIN 调参；同步调用耗时体验；单进程锁边界与进程外写入限制；不同入口（web/QQ/光遇/主动消息）覆盖范围。
+
+========================================================================
+九、最终声明
+========================================================================
+Phase 2 核心设计已冻结，当前处于实施准备阶段，等待用户明确授权后才能开始实施。
+
+- 本次只做实施前准备与源码只读核对；未修改任何代码、数据库、提示词、记忆或线上配置；未部署；未执行测试。
+- 未擅自开始 Phase 2 实施；不扩展 Phase 3、Phase 4、Phase 5。
+- 不再生成第二十轮或后续纯设计修订稿。
+
+（报告完）

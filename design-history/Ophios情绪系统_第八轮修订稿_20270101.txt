@@ -1,0 +1,313 @@
+Ophios（玄逸）情绪系统 · 第八轮设计修订稿（纯设计，未实施）
+======================================================================
+日期：2027-01-01
+状态声明：本稿为【设计完成】，代码未修改、未测试。Phase 2 情绪系统未授权实施。
+约束：不修改任何代码、数据库、提示词、记忆或线上配置，不执行测试。区分【已核实源码】与【新增设计】，不虚构现有函数/字段/能力。
+源码基线：/tmp/oph_live 镜像（server.py / brain.py / memory.py）。
+
+授权边界（不变）
+- 已批准：Phase 0（备份基线）、Phase 1（SYSTEM + 人格样例）。
+- 未授权：Phase 2 情绪、Phase 3 自我画像、Phase 4 主动联系、Phase 5 其它入口。
+
+==============================================================
+〇、已核实源码前提（本轮设计的事实基础）
+==============================================================
+【已核实】
+- state 表：k TEXT PRIMARY KEY, v TEXT（server.py:87）；state_get/state_set 每次各开一条 sqlite 连接、独立提交（server.py:639–645）。
+- db() = sqlite3.connect(DB_PATH, timeout=10)，未设 isolation_level；`with db()` 退出无异常 commit、异常 rollback；同一连接内多条写属于同一事务（server.py:54、75）。
+- 现有计数器（draw_edit_count 等，server.py:1623/1653/4276）都是先 state_get 再 state_set 的非原子写法；本方案不沿用这个模式，序号在事务内分配。
+- maybe_extract 后台时机、12 秒节流（server.py:625）；daemon 线程（memory.py:470/477）；proactive_loop 后台循环（CHECK_EVERY、逐块 try/except）。
+- save_msg 返回 lastrowid；web 9142 / QQ 6920 / 光遇 8974。
+- 现有锁 2024/3768/4203；非阻塞 acquire 5172；impulses kv 6185。
+
+【新增设计（源码尚不存在，勿当已有能力）】
+- state key：emotions、emotion_tombstones、emotion_seq（序号计数器）。
+- 不新建数据库表，不改 messages 结构。
+
+==============================================================
+一、六个问题的处理决定
+==============================================================
+
+问题 1：墓碑生成顺序——先出清除事件，再合并墓碑
+----------------------------------------------------------------------
+顺序修正为：
+1. 第二把锁内读取最新 emotions 与 tombstones。
+2. 对最新 emotions 执行确定性时间衰减（基于 latest 时间戳）。
+3. 执行通过 revision 校验的模型动作。
+4. 收集“衰减归零”和“模型动作导致归零/清除”的全部事件，形成本轮清除集合。
+5. 在旧墓碑基础上合并本轮新墓碑、按 id 去重、清理过期项。
+6. 最终 emotions 与 tombstones 在同一 state_set_multi 事务提交。
+保证：任何从 emotions 物理删除的条目，都必须在同一事务内有对应墓碑；先算清除集合，再写墓碑，避免“先写墓碑、后清情绪”导致漏墓碑。
+
+问题 2：损坏即整体暂停，衰减删除不再单独放行
+----------------------------------------------------------------------
+v1 保守策略：
+- emotions 或 emotion_tombstones 任意一个 JSON 损坏：本轮整个情绪更新暂停。
+- 不执行衰减、不执行模型动作、不写入任何相关 state key。
+- 原始损坏数据保留，不得用空列表覆盖；记日志等待人工恢复。
+- 恢复后，下一次更新依据 last_decay_ts 补算真实时间衰减（衰减不依赖本次保存）。
+- 后台启动清扫遇到损坏数据：跳过该 key 的清扫与写入，不重建、不清空；记日志。
+副作用说明：暂停期间该会话情绪保持旧状态，不更新、不归零；可能导致短期情绪陈旧，但优于丢失去重记录或无墓碑删除。该副作用可接受，恢复后自动补算。
+
+问题 3：事件 ID 原子分配与持久化
+----------------------------------------------------------------------
+- 序号计数器 state key "emotion_seq"，存整数字符串。
+- 只在第二把锁内读取最新计数器并分配新 ID；新 ID、计数器、emotions、tombstones 必须在同一个 state_set_multi 事务提交；事务失败全部回滚。
+- 计数器损坏或不可解析：暂停新建事件（add），已有情绪的衰减/强化照常评估；不得猜测编号。
+- 初始化：emotion_seq 缺失视为 0。
+- 旧数据迁移：v1 线上无 emotions 数据（旧 state.mood 是另一套半成品，不迁移为情绪条目）；将来若迁移，给每条旧条目补一个稳定 id 并把计数器置为最大 id+1，步骤可重跑。
+- 进程重启：计数器持久化在 kv，重启后不丢；分配仍受 EMOTION_LOCK 串行化。
+- 并发不重复：EMOTION_LOCK 包住读取计数器→算 next→写库 的全过程，同一事务内完成，两线程不会拿到相同 ID。
+- 与 SQLite 事实核对：同一连接内先 SELECT 当前序号、计算 next、再写 emotions/tombstone/计数器，退出 with 统一 commit；中途异常整体 rollback。方案在当前 sqlite 单连接事务模型下成立。
+
+问题 4：message_key 去重（有限容量、有限期，不建表）
+----------------------------------------------------------------------
+限制先说清：单条情绪不可能记下所有历史消息 id，v1 用有限列表承载最近若干条 message_key，超出即淘汰最旧的；更早消息重复时可能无法识别为重复——这是已知限制，不假称已解决。
+- 保存位置：每条 emotion 的 recent_msgs（message_key 列表）；墓碑条目保留其 message_keys。
+- 容量：recent_msgs 上限 3（可配置）；墓碑 message_keys 上限 3。
+- 过期：随情绪移除而移除；墓碑在 TOMBSTONE_WIN 内有效，过期一并清除。
+- 去重判断：
+  · 当前消息 message_key 命中某 active 条目的 recent_msgs，或命中某墓碑 message_keys → 视为重复，不二次产生/不重复强化。
+  · 未命中 → 继续走事件匹配；新强化时把 message_key 追加进 recent_msgs（超限淘汰最旧）。
+- 墓碑期内重复消息：按墓碑去重，不复活、不新建。
+
+问题 5：id 与 event_key 合并，删除冗余 event_key
+----------------------------------------------------------------------
+- v1 保留单一稳定 id，不再设 event_key 字段。
+- emotion 条目用 id；模型匹配已有事件时返回已有 id 或 NEW；墓碑使用同一 id。
+- 模型不得生成或改写 id；NEW 由系统在事务内分配。
+- 无真实技术必要不保留第二标识；墓碑与去重一律依据稳定 id。
+
+问题 6：墓碑时间与去重规则统一
+----------------------------------------------------------------------
+- cleared_ts = 首次清除时间（一次性记录）。
+- 同一 id 在窗口期内再次出现清除记录：不重置 cleared_ts，窗口仍从首次清除时间起算。
+- 过期窗口 TOMBSTONE_WIN 从 cleared_ts 计算。
+- 墓碑去重只依据稳定 id；不同事件不得仅凭人物、关键词、相似 cause_sig 合并。
+- cause_sig 仅作文本参考，不参与匹配。
+
+==============================================================
+二、修订后完整数据结构（state kv，不新建表）
+==============================================================
+
+emotions —— JSON 数组，每条：
+  {
+    "id": "evt_0007",                // 稳定 ID，系统分配；模型不可改写
+    "kind": "吃醋",                  // 开心/得意/不悦/吃醋/委屈/赌气/想念/放松
+    "valence": "负",
+    "intensity": 2,                  // 0~3；到 0 即删除并入墓，不留正文
+    "confidence": 0.7,               // 0~1；低于阈值（建议 0.6，待实测）不入库
+    "cause": "她提到别人陪她打游戏",
+    "evidence": {
+      "her_msg_id": "msg_8821",
+      "my_reply_id": "msg_8822",
+      "snippet": "原话片段"
+    },
+    "recent_msgs": ["web|msg_8821"],  // 最近 message_key，上限 3
+    "raised": false,
+    "raise_count": 0,
+    "source": "her_message",
+    "since_ts": 1716...,
+    "last_ts": 1716...,
+    "last_decay_ts": 1716...,
+    "decay_source": "time",          // time / soften / clear
+    "status": "active",              // active / softening（无 cleared）
+    "rev": 3                          // 语义性变化递增；时间衰减不递增
+  }
+
+emotion_tombstones —— JSON 数组：
+  {id, kind, message_keys: [...], cause_sig, cleared_ts}
+
+emotion_seq —— 单 key，整数字符串，下一个可用序号。
+
+参数（配置）：
+- BUCKET[kind]：衰减桶长（线性按桶递减，非半衰期）。
+- TOMBSTONE_WIN：墓碑保留窗口。
+- ACTIVE_MAX（建议 4）；recent_msgs 上限 3；单轮负向新增上限 1；confidence 阈值；LOCK_ACQUIRE_TIMEOUT。
+- 无 retry 队列；无 KEEP_CLEAR_WIN；无 event_key 字段。
+
+==============================================================
+三、完整 update_emotions 伪代码
+==============================================================
+
+  def update_emotions(her_line, my_line, dialog_recent):
+      # —— 第一把锁：读快照（含 rev）——
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion lock busy, skip")
+          return
+      try:
+          cur = load_emotions_raw()
+          if cur is CORRUPT:
+              return                                  # 损坏：本轮整体暂停
+          snapshot = deepcopy(cur.list)
+          snap_rev = {e["id"]: e["rev"] for e in snapshot}
+      finally:
+          EMOTION_LOCK.release()
+
+      # —— 锁外：模型判定（可失败；动作仅建议性，带 target_id / target_rev）——
+      acts = []
+      model_ok = False
+      try:
+          acts = model_decide_emotions(snapshot, her_line, my_line, dialog_recent)
+          model_ok = isinstance(acts, list)
+      except Exception:
+          acts = []
+          model_ok = False
+
+      # —— 第二把锁：重读最新状态，衰减 → 校验动作 → 收集清除 → 合并墓碑 → 事务提交 ——
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion lock busy on save, skip")
+          return
+      try:
+          latest_e = load_emotions_raw()
+          latest_t = load_tombstones_raw()
+          if latest_e is CORRUPT or latest_t is CORRUPT:
+              return                                  # 任一损坏：整体暂停，不写任何 key
+
+          decayed = apply_time_decay(latest_e.list)   # 确定性衰减，基于 latest；不改 rev
+
+        cleared_ids = collect_cleared(decayed)        # 衰减归零的条目
+
+        if model_ok:
+            decayed, acted_clear = merge_actions(
+                latest=decayed, snap_rev=snap_rev, acts=acts)
+            cleared_ids |= acted_clear              # 模型动作导致归零的条目
+
+        # 在旧墓碑上合并：保留旧墓碑 + 本轮清除；按 id 去重；清过期；不重置 cleared_ts
+        final_tomb = merge_tombstones(latest_t.list, decayed, cleared_ids)
+
+        # 需要新建的 id 在事务内分配（见第四节）
+        new_ids = allocate_new_ids(decayed)         # 仅 NEW 条目；计数器与内容同事务
+        final_emotions = stamp_new_ids(decayed, new_ids)
+
+        state_set_multi({
+            "emotions": dump_json(final_emotions),
+            "emotion_tombstones": dump_json(final_tomb),
+            "emotion_seq": str(next_seq),
+        })
+    finally:
+        EMOTION_LOCK.release()
+
+collect_cleared(emotions): 返回 intensity == 0 的 id 集合（这些将从 emotions 移除并入墓）。
+
+merge_actions 规则：
+- add：message_key 命中 active recent_msgs / 墓碑 message_keys → 跳过；模型返回已有 id 且校验通过 → 强化；NEW 且未超 ACTIVE_MAX → 待分配 id。
+- raise/soften/clear：target_id 存在且 rev == snap_rev[id] 才执行；不符 → 丢弃；语义变化 rev+1；导致归零记入 acted_clear。
+- 分叉不可对账：丢弃动作，不入队。
+
+merge_tombstones(old_tomb, emotions, cleared_ids):
+- 旧墓碑中未过期者保留；本轮 cleared_ids 追加；按 id 去重；同 id 保留首次 cleared_ts；清掉超 TOMBSTONE_WIN 者。
+- 确认：每个被移除的 emotion 都出现在 final_tomb；不存在无墓碑删除。
+
+==============================================================
+四、state_set_multi 与事件 ID 分配的事务伪代码
+==============================================================
+
+  def state_set_multi(mapping, seq_alloc=None):
+      with db() as c:                              # 一条连接，一个事务
+          if seq_alloc is not None:
+              c.execute("INSERT INTO state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        ("emotion_seq", str(seq_alloc.next_seq)))
+          for k, v in mapping.items():
+              c.execute("INSERT INTO state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        (k, str(v)))
+      # 退出 with 统一 commit；异常整体 rollback；事务内无模型/网络调用
+
+allocate_new_ids(decayed):
+- 必须在第二把锁、同一事务上下文里读取 emotion_seq。
+- 事务内流程：读取当前 seq（损坏/不可解析 → 暂停新建，不猜号）→ 为每个 NEW 条目依次分配 evt_seq、evt_seq+1… → next_seq = 最大值+1。
+- 新 ID、emotions、tombstones、emotion_seq 一起提交；事务回滚则 ID 与计数器都不落库。
+- 并发：EMOTION_LOCK 串行化分配，两线程不重复取号。
+
+计数器损坏处理：暂停 add；decay/soften 等不依赖新 id 的动作仍可按最新状态评估；计数器恢复后再分配新号。
+
+==============================================================
+五、坏 JSON、并发冲突、墓碑过期、进程重启
+==============================================================
+
+坏 JSON
+- emotions 或 tombstone 损坏：整体暂停本轮更新，不衰减、不动作、不写 key；原值保留，不写空；日志记录。
+- 计数器损坏：暂停新建事件；不猜测编号。
+- 恢复：人工从备份回填对应 key；emotions/tombstone 恢复后下一轮继续；衰减按 last_decay_ts 补算。
+
+并发冲突
+- 锁外模型；第二把锁重读 latest；rev 不符即丢弃旧动作；以 latest 为准。
+- 模型不在持锁区间；冲突动作不入重试队列，丢弃等下一轮重判。
+- 计数器在锁内事务分配，避免重复号。
+
+墓碑过期
+- 清扫按 cleared_ts 与 TOMBSTONE_WIN 移除；窗口期内同 id 不复活；过期后再现允许新条目。
+- 清扫遇到损坏 key：跳过、不重建、不清空、记日志。
+
+进程重启
+- emotions / 墓碑 / 计数器从 kv 恢复；时间戳不丢；无 retry 需恢复。
+- 启动跑一次清扫，按真实时间补算衰减与墓碑过期；单项损坏单独跳过。
+
+==============================================================
+六、逐项验证点（设计上如何保证）
+==============================================================
+1. 每次物理删除必然有墓碑：先收集 cleared_ids，再在 merge_tombstones 写入；事务提交前断言被移除条目都在 final_tomb。
+2. 情绪与墓碑原子提交：同一 state_set_multi 连接事务，要么全成要么全滚。
+3. 计数器与新 ID 原子提交：同事务写 emotion_seq；回滚则 ID 不落库。
+4. 同一条消息不会重复强化：recent_msgs / 墓碑 message_keys 去重；命中即跳过。
+5. 旧快照动作不覆盖新状态：rev 校验；rev 已变或目标消失即丢弃。
+6. 损坏数据不被空列表覆盖：三态读取，损坏保留原值，不写空。
+
+==============================================================
+七、测试用例与验收标准
+==============================================================
+墓碑顺序（问题 1）
+- 衰减归零 + 模型清除各构造一条：保存后 emotions 无该两条，墓碑各有一条；不存在“情绪已删、墓碑缺记录”。
+- 强制在提交前中断事务：emotions 与墓碑要么都变、要么都不变。
+
+损坏暂停（问题 2）
+- 分别构造 emotions 损坏、tombstone 损坏、计数器损坏：本轮无任何 key 写入，原值保留；日志存在。
+- 恢复后：衰减按 last_decay_ts 补算；不出现空列表覆盖。
+
+ID 原子分配（问题 3）
+- 并发两个 NEW：拿到的 id 不同；计数器等于最大 id+1；事务回滚后新 id 不落库。
+- 计数器缺失：从 0 起；计数器损坏：新建暂停，旧条目衰减不受阻。
+
+消息去重（问题 4）
+- 三条消息逐步强化同一事件：recent_msgs 保留最近 3 条；最早消息再处理时若已在列表内不重复强化。
+- 墓碑期内同 message_key 再现：不复活、不新建。
+- 已知限制：超出 recent_msgs 容量的更早消息重复，可能被当新消息——用测试固定该行为，不夸大为已解决。
+
+id 合并（问题 5）
+- 模型返回已有 id：匹配到该条目；返回 NEW：系统分配；模型输出的 id 文本被忽略，不改写。
+
+墓碑时间（问题 6）
+- 二次清除不重置 cleared_ts；窗口始终从首次 cleared_ts 计算；墓碑只按 id 去重，不按 cause_sig/关键词合并。
+
+通用
+- 重复调用不随次数跳变；重启后按真实时间补算；锁超时放弃后下轮补算不丢衰减。
+- 短期情绪不进 facts/self_profile；SYSTEM 最高优先级；无证据不入库；无强制情绪台词/表情。
+- 任一失败路径不阻塞主回复；回滚 = 删除 emotions / emotion_tombstones / emotion_seq 三个 state key，旧 state.mood 保留。
+
+==============================================================
+八、仍然存在的风险
+==============================================================
+- 事件匹配依赖模型保守判断；早期可能过宽或过碎，需观察校准。
+- recent_msgs 容量有限，超出容量的历史消息去重不可靠（已知限制）。
+- sqlite 每条事务新开连接；高并发写下受 timeout=10 约束，极端积压需压测。
+- 单进程线程锁足够；多进程/多副本仍需乐观锁或分布式锁（当前不涉及）。
+- 上限 4 拒绝新事件后，新刺激只落在既有情绪上；是否够用待线上观察。
+- flash 对证据把握度与 uncertain 的稳定性，待实测。
+
+==============================================================
+九、源码对应（已核实 / 新增设计）
+==============================================================
+【已核实可复用】
+- server.py:54 DB_PATH；75 db()（timeout=10，新连接）；87 state 表；639–645 state_get/state_set。
+- server.py:625 maybe_extract；memory.py:470/477 daemon 线程；proactive_loop 后台循环。
+- server.py:797 save_msg lastrowid；web 9142 / QQ 6920 / 光遇 8974。
+- server.py:1912 call_dify；brain.py:100 build()；5913 bump_state（旧半成品并存）；1094 mood_word；7160 /api/status；brain.py:123 voice_mood。
+- 现有锁 2024/3768/4203；非阻塞 acquire 5172；impulses kv 6185。
+
+【新增设计（源码尚不存在）】
+- state key：emotions、emotion_tombstones、emotion_seq。
+- 字段：recent_msgs、rev、raised、raise_count、last_decay_ts 等；无 event_key。
+- 函数：load_emotions_raw / load_tombstones_raw / apply_time_decay / merge_actions / merge_tombstones / collect_cleared / allocate_new_ids / sweep_emotions / state_set_multi。
+- EMOTION_LOCK。
+
+边界声明：本稿所有结构、锁、函数、事务封装均为【新增设计】；线上仍是旧 state.mood 半成品，情绪判定结果未进入聊天链路。Phase 2 仍未实施，且未获授权；Phase 0/1 之外的编码、测试、上线需用户再次确认。

@@ -1,0 +1,275 @@
+《Ophios（玄逸）情绪系统 · 第十九轮设计修订稿（纯设计，未实施）》
+
+日期：2027-01-02
+轮次：第十九轮（最小修订）
+性质：纯设计修订，未实施，未测试，未获实施授权。
+范围：只修复第十八轮两个确定性伪代码错误（assign_ids 必然拒绝 NEW；validate_final_state 把既有 ID 误判为新 ID），并补齐 validate_emotion / validate_tombstone 的完整伪代码；不重开第十八轮已闭合的五项，不新增字段、机制或范围。
+
+标记口径：【已核实源码】【此前设计】【本轮新增设计】【待编码阶段核实】【尚未解决】
+
+========================================================================
+一、修复 assign_ids()（问题 1）
+========================================================================
+1. 问题
+第十八轮伪代码 `if cid in used or int(cid.split("_")[1]) >= nxt: return None`：新 ID 数字部分本来就等于 nxt，第二个条件恒真，每次分配 NEW 都返回 None，NEW 永远创建不了。
+
+2. 修复
+- 删除恒真条件；只检查真正的冲突与格式：编号为非负整数、cid 不在 used。
+- 分配后 nxt 递增；新 ID 列表显式返回（new_ids），供 validate_final_state 使用。
+- 不删墓碑、不降 seq、不绕过校验。
+- 无 NEW 且旧 seq 缺失：返回 final_seq=None，不补写。
+
+3. 完整伪代码（assign_ids）
+  def assign_ids(items, pending, final_tombs, prev_ids, seq_state):
+      # 参数：
+      #   items: dict[id -> emotion]，已完成的 decayed+merge 后的 active（不含新条目）
+      #   pending: list[pending_new]，已通过去重/容量校验的待建条目
+      #   final_tombs: list[tombstone]，本轮最终墓碑
+      #   prev_ids: set[str]，本轮开始时旧 active ID ∪ 旧 tombstone ID ∪ 本轮清理前的墓碑 ID
+      #   seq_state: parse_seq_state 的返回 {ok,key_source,content_status,value}
+      # 返回：(out, final_seq, new_ids) 或 None
+      out = {k: dict(v) for k, v in items.items()}
+      used = set(out) | set(prev_ids) | {t["id"] for t in final_tombs}
+      new_ids = []
+      old_val = seq_state["value"] if (seq_state["ok"] and seq_state["value"] is not None) else None
+      if pending:
+          if old_val is None:
+              return None                      # 旧 seq 缺失/损坏：禁止 NEW
+          nxt = old_val
+          for p in pending:
+              if not isinstance(nxt, int) or nxt < 0:
+                  return None
+              cid = "evt_%04d" % nxt
+              if cid in used:                  # 仅真正的 ID 冲突
+                  return None
+              if not is_valid_id(cid):
+                  return None
+              out[cid] = {**p, "id": cid}
+              used.add(cid)
+              new_ids.append(cid)
+              nxt += 1
+          final_seq = nxt
+      else:
+          final_seq = old_val                  # 无 NEW：保持原值；旧值缺失时保持 None
+      return out, final_seq, new_ids
+
+========================================================================
+二、修复 validate_final_state()（问题 2）
+========================================================================
+1. 问题
+第十八轮 `if n_new: for k in items: if k in prev_ids: return False`：items 包含既有 active，其 ID 本来就在 prev_ids 里，只要同轮有 NEW 就必失败。
+
+2. 修复
+- 只检查本轮新分配的 ID（显式传入 new_ids），不遍历全部 items 套用 prev_ids。
+- 新分配 ID 数量 == n_new；每个新 ID 都在 items 里，且 key==e["id"]；不在 prev_ids；不在 tombstone ID 集合。
+- final_seq == old_seq + n_new（旧 seq 有效时）；旧 seq 缺失时 n_new 必须为 0 且 seq 为 None。
+- 既有 active ID（不在 new_ids 的 key）必须属于 prev_ids，且不在 tombstone 集合（active∩tomb=∅）。
+- dict key == emotion["id"] 对每条检查；active/tombstone ID 各自唯一（tombstone 列表查重；字典 key 天然唯一再查 e["id"] 重复）。
+- 新 ID 数值部分 < final_seq。
+
+3. 完整伪代码（validate_final_state）
+  def validate_final_state(items, tombs, seq, old_seq_state, n_new, new_ids, prev_ids):
+      # 参数：
+      #   items: dict[id -> emotion]（最终 active）
+      #   tombs: list[tombstone]（最终墓碑）
+      #   seq: int 或 None（最终 emotion_seq）
+      #   old_seq_state: 本轮开始时的 parse_seq_state 结果
+      #   n_new: int（assign_ids 返回的 new_ids 长度）
+      #   new_ids: list[str]（本轮实际新分配的 ID）
+      #   prev_ids: set[str]
+      # 返回：bool（True=可提交）
+      if not isinstance(n_new, int) or n_new < 0: return False
+      if not isinstance(new_ids, list) or len(new_ids) != len(set(new_ids)): return False
+      if len(new_ids) != n_new: return False
+      # 逐条结构 + key 一致性
+      for k, e in items.items():
+          if not isinstance(e, dict): return False
+          if k != e.get("id"): return False
+          if not validate_emotion(e): return False
+      # active ID 唯一（对象内 id 也检查，防两 key 同 id）
+      eids = [e["id"] for e in items.values()]
+      if len(eids) != len(set(eids)): return False
+      # tombstone 唯一 + 结构
+      tids = [t["id"] for t in tombs]
+      if len(tids) != len(set(tids)): return False
+      for t in tombs:
+          if not validate_tombstone(t): return False
+      # 交集为空
+      if set(items) & set(tids): return False
+      # 新 ID 校验
+      for nid in new_ids:
+          if nid in prev_ids: return False
+          if nid in tids: return False
+          if nid not in items: return False
+          if not is_valid_id(nid): return False
+      # 非新条目必须都是旧 active（未凭空出现）
+      for k in items:
+          if k not in new_ids and k not in prev_ids: return False
+      # seq 校验
+      old_ok = old_seq_state["ok"] and old_seq_state["value"] is not None
+      if old_ok:
+          if seq is None or not isinstance(seq, int) or isinstance(seq, bool): return False
+          if seq != old_seq_state["value"] + n_new: return False
+      else:
+          if n_new != 0: return False
+          if seq is not None: return False
+      # 新 ID 数值 < seq
+      for nid in new_ids:
+          num = int(nid.split("_")[1])
+          if not (0 <= num < seq): return False
+      return True
+
+4. 对 update_emotions 调用处的同步改动（只改这两行）
+  原：
+      res = assign_ids(items2, pending, final_tombs, prev_ids, sseq)
+      final_items, final_seq, n_new = res
+      validate_final_state(final_items, final_tombs, final_seq, sseq, n_new, prev_ids)
+  新：
+      res = assign_ids(items2, pending, final_tombs, prev_ids, sseq)
+      if res is None: return {"status":"VALIDATION_FAILED"}
+      final_items, final_seq, new_ids = res
+      if not validate_final_state(final_items, final_tombs, final_seq, sseq, len(new_ids), new_ids, prev_ids):
+          return {"status":"VALIDATION_FAILED"}
+
+========================================================================
+三、结构校验函数完整伪代码（无省略）
+========================================================================
+3.1 公共判定
+  EMOTION_KEYS = {"id","rev","kind","valence","intensity","confidence","cause","evidence",
+                  "recent_msgs","status","raised","raise_count","source","since_ts","last_ts",
+                  "last_decay_ts","decay_source"}                                  # 17
+  TOMB_KEYS = {"id","kind","message_keys","cause_sig","cleared_ts"}              # 5
+  ID_RE = re.compile(r"^evt_(0[0-9]{3}|[1-9][0-9]{3,})$")
+  STATUS = {"active","softening"}
+
+  def is_num(x): return isinstance(x,(int,float)) and not isinstance(x,bool) and math.isfinite(x)
+  def is_int(x): return isinstance(x,int) and not isinstance(x,bool)
+  def is_str(x, lo=0, hi=64): return isinstance(x,str) and lo <= len(x) <= hi and x.strip() == x
+  def is_valid_id(x): return isinstance(x,str) and ID_RE.match(x) is not None
+
+  def is_key_list(x, cap):
+      # list[str]，0..cap 项，每项非空、去首尾空白后不变、≤64 字符、项不重复
+      if not isinstance(x, list) or len(x) > cap: return False
+      for s in x:
+          if not isinstance(s, str): return False
+          if not (1 <= len(s) <= 64) or s.strip() != s: return False
+      return len(x) == len(set(x))
+
+3.2 validate_emotion(e)（完整）
+  def validate_emotion(e):
+      if not isinstance(e, dict): return False
+      if set(e.keys()) != EMOTION_KEYS: return False
+      if not is_valid_id(e["id"]): return False
+      if not (is_int(e["rev"]) and e["rev"] >= 1): return False
+      if not is_str(e["kind"], 1, 32): return False
+      if not (is_num(e["valence"]) and -1.0 <= e["valence"] <= 1.0): return False
+      if not (is_int(e["intensity"]) and e["intensity"] in (1, 2, 3)): return False
+      if not (is_num(e["confidence"]) and 0.0 <= e["confidence"] <= 1.0): return False
+      if not is_str(e["cause"], 0, 200): return False
+      if not is_key_list(e["evidence"], 3): return False            # 无序，投影时排序
+      if not is_key_list(e["recent_msgs"], 3): return False          # 保序，不排序
+      if not isinstance(e["status"], str): return False     # 先类型检查，防 list/dict 不可哈希引发 TypeError
+      if e["status"] not in STATUS: return False
+      if not isinstance(e["raised"], bool): return False
+      if not (is_int(e["raise_count"]) and e["raise_count"] >= 0): return False
+      if not is_str(e["source"], 0, 64): return False
+      for k in ("since_ts","last_ts","last_decay_ts"):
+          if not (is_int(e[k]) and e[k] >= 0): return False
+      if e["since_ts"] > e["last_ts"]: return False
+      if e["since_ts"] > e["last_decay_ts"]: return False
+      if not is_str(e["decay_source"], 0, 64): return False
+      return True
+  说明：不含 now 的未来窗口检查（由 validate_timestamp_window 负责，第十七/十八轮既定）。
+
+3.3 validate_tombstone(t)（完整）
+  def validate_tombstone(t):
+      if not isinstance(t, dict): return False
+      if set(t.keys()) != TOMB_KEYS: return False
+      if not is_valid_id(t["id"]): return False
+      if not is_str(t["kind"], 1, 32): return False
+      if not is_key_list(t["message_keys"], 3): return False
+      if t["message_keys"] != sorted(t["message_keys"]): return False   # 存储规范化为字典序
+      if not is_str(t["cause_sig"], 0, 64): return False
+      if not (is_int(t["cleared_ts"]) and t["cleared_ts"] >= 0): return False
+      return True
+
+========================================================================
+四、NEW 全流程逐步验证（T148–T155，设计级，未执行）
+========================================================================
+路径：候选 NEW → new_candidate_dedup(news_sorted, now, msg_key) → pending →
+      assign_ids(items2, pending, final_tombs, prev_ids, sseq) → validate_final_state(...) → persist_emotions_tx(...)
+
+T148 空 active、空 tombstone、seq=0，一个 NEW（msg_key=m1, now=T）
+- new_candidate_dedup → pending=[{kind..cause, evidence:[m1], recent_msgs:[m1], since/last/last_decay=T, decay_source:"decay_v1", status:"active", raised:False, raise_count:0, rev:1, intensity:1, source:"model"}]，dropped=[]。
+- prev_ids=∅。assign_ids：used=∅，cid="evt_0000"，不在 used，out={"evt_0000": {...id evt_0000}}，final_seq=1，new_ids=["evt_0000"]，返回 (out,1,["evt_0000"])。
+- validate_final_state：keys 一致；new_ids 长度 1==n_new；不在 prev_ids；seq==0+1；evt_0000 数值 0<1 → True。
+- persist：写 emotions 1 条、tombstones []、emotion_seq "1"。status=OK。
+
+T149 已有 active evt_0000（seq=1），本轮 add_new 一个（msg_key=m2）
+- decayed items 含 evt_0000（不变）；pending 1 条。
+- prev_ids={evt_0000}；used={evt_0000}；cid="evt_0001" 不在 used → out 含 evt_0000（原样）与 evt_0001（新建）；final_seq=2，new_ids=["evt_0001"]。
+- validate_final_state：evt_0000 是旧 ID，不在 new_ids 中，不触发「新 ID 不得在 prev_ids」；evt_0000 ∈ prev_ids（非新条目检查通过）；seq==1+1 → True。既有情绪不被误判。status=OK。
+
+T150 空 active、seq=3，同批两个不同 NEW（排序后 A、B）
+- pending=[A,B]；assign_ids → evt_0003(A)、evt_0004(B)、final_seq=5、new_ids=[evt_0003,evt_0004]。
+- validate：len(new_ids)==2==n_new；seq==3+2；两 ID 数值 <5 → True。连号、seq 正确递增。
+
+T151 构造冲突：seq=5 但 items 里已有 evt_0005（模拟旧数据异常），add_new 1 个
+- assign_ids：cid="evt_0005" ∈ used → 返回 None → update_emotions 返回 VALIDATION_FAILED，不写库。不删墓碑、不降 seq。期望终态与初始完全一致。
+
+T152 构造冲突：tombstone 已有 evt_0005，seq=5，add_new 1 个
+- used 含墓碑 ID；cid="evt_0005" ∈ used → None → VALIDATION_FAILED，墓碑不被删除，seq 不变。
+
+T153 seq 缺失（sseq.ok=True,value=None 或 ok=False），add_new 1 个
+- merge_actions 已判 seq 不可用 → add_new 全拒（reason=seq_unavailable, category=REJECTED）；pending=[]。
+- assign_ids：old_val=None，pending 空 → final_seq=None，out 原样。
+- validate：old_ok=False，n_new==0，seq 为 None → True。
+- persist：seq is None → 不写 emotion_seq（保持缺失）；只写衰减/墓碑变化（若有）。期望 emotion_seq 仍不存在。
+
+T154 篡改 n_new：实际 new_ids 1 个但传 n_new=2（或 new_ids 去重后数量不符）
+- validate 立即 False（len(new_ids)!=n_new 或 set 去重后长度不符）→ VALIDATION_FAILED，不提交。
+
+T155 无 NEW 的正常更新：active evt_0000 被 strengthen，seq=1
+- pending=[]；assign_ids → out 仅 evt_0000 修改版，final_seq=1，new_ids=[]。
+- validate：n_new=0；seq==1+0；new_ids 空循环不执行；evt_0000 ∈ prev_ids → True。
+- persist：emotions 更新、seq 写回 "1"（原值不变）。status=OK。
+
+T156 status 类型损坏：分别把 status 置为 list、dict、int、None、bool → validate_emotion() 均正常返回 False，不抛 TypeError；validate_final_state 因此返回 False，update_emotions 返回 VALIDATION_FAILED 且不写库（不得因异常中断主聊天）。
+
+========================================================================
+五、不变量与冻结判断
+========================================================================
+- 保留 T1–T155 中既有编号（T1–T147 原样，本轮新增 T148–T155）。
+- 不变量 1–94 保留；新增：
+  95. assign_ids 只拒绝：旧 seq 不可用且有 NEW、ID 冲突、ID 格式非法；不得设置恒真拒绝条件；新 ID 列表显式返回。
+  96. validate_final_state 只对 new_ids 套用「不在 prev_ids」；既有 active 不参与该检查；并校验 new_ids 数量==n_new==len(new_ids)、seq==old+n_new、旧 seq 无效时 n_new=0 且 seq 不补写。
+- 映射：95 → assign_ids / T148–T153；96 → validate_final_state / T149–T155。
+
+冻结判断（逐问）：
+1. 两个 ID 问题是否真正闭合？ 是。恒真条件已删；新 ID 只查冲突/格式；validate_final_state 改为只查 new_ids，既有 ID 不再误判；T148–T155 给出逐步预期。
+2. NEW 完整路径是否在伪代码层面闭合？ 是。去重→pending→assign_ids→validate_final_state→persist 已逐步走通（T148/T149/T150/T155 正常，T151/T152/T153/T154 拒绝路径明确）。
+3. 结构校验函数是否完整无省略？ 是。validate_emotion（17 字段）与 validate_tombstone（5 字段）逐字段写出，含 exact keys、类型、范围、列表长度/唯一性、静态时间关系、ID 格式、message_keys 排序。
+4. 是否还存在同等级阻塞问题？ 无。
+
+「Phase 2 核心设计可冻结。」
+
+其余事项全部登记为编码阶段核实（底层 timeout 是否支持总硬超时、各入口 msg_key 格式、旧 evidence 是否存在）或实施测试阶段验证（CLOCK_SKEW、衰减/容量参数、同步调用耗时体验、单进程锁边界）。
+
+设计冻结不代表实施授权。Phase 2 仍未获用户明确授权，不得实施任何修改。本轮未修改代码、数据库、提示词、记忆或线上配置，未执行测试。
+
+最终确认（按本轮指令逐问）：
+1. 第十八轮六项阻塞问题（超时适配与预算起点、去重变量、时间戳窗口校验、seq/字典键断言、墓碑保序保留、evidence 语义）全部闭合（设计层）。
+2. 第十九轮两个 ID 确定性错误（assign_ids 恒真拒绝、validate_final_state 误判既有 ID）全部修复。
+3. NEW 完整流程（候选生成→去重→pending→assign_ids→validate_final_state→persist_emotions_tx）在伪代码层面闭合，T148–T153 覆盖成功、冲突、seq 缺失路径。
+4. validate_emotion()（17 字段，含 status 先判 str 再判枚举，防不可哈希 TypeError）与 validate_tombstone()（5 字段）完整、无省略；新增 T156 覆盖 status 为 list/dict/int/None/bool 时返回 False 不抛异常。
+5. 无新的同等级阻塞问题。
+
+「Phase 2 核心设计可冻结。」
+
+剩余事项（不再生成纯设计修订轮次）：
+- 编码阶段核实：底层模型调用客户端是否支持总硬超时；各入口 msg_key 格式是否 ≤64；线上是否已有旧 evidence 对象。
+- 实施测试阶段验证：CLOCK_SKEW=300 适用性；DECAY_PERIOD_SEC、DECAY_STEP、ACTIVE_MAX、TOMBSTONE_WIN 取值；同步调用最长等待约 60 秒的体验；单进程锁边界与进程外写入限制。
+
+设计冻结不代表实施授权。Phase 2 仍需等待用户明确授权后才能实施。本轮未修改代码、数据库、提示词、记忆或线上配置，未执行测试。
+
+（全文完）

@@ -1,0 +1,473 @@
+《Ophios（玄逸）情绪系统 · 第十八轮设计修订稿（纯设计，未实施）》
+
+日期：2027-01-02
+轮次：第十八轮
+性质：Phase 2 最终阻塞项审查与最小修复
+状态：【纯设计修订，未实施，未测试，未获 Phase 2 实施授权】
+
+标记口径：【已核实源码】【此前设计】【本轮新增设计】【待编码阶段核实】【尚未解决】
+
+========================================================================
+零、审查范围与交付说明
+========================================================================
+- 审查对象：第十七轮设计修订稿全文（41,152 字，20 节，T1–T129，不变量 1–89）。
+- 本轮只处理第十八轮指令列出的六项阻塞问题；不重开已闭合项，不新增机制，不新增持久化字段。
+- 六项全部判定为阻塞，全部在本轮做最小修复并给出完整伪代码；修复后六项设计规则均可冻结（第 1 项中的底层 timeout 能力仍待编码阶段核实）。
+- 第 1–6 项后附修订后的完整伪代码（不含省略）。
+
+========================================================================
+一、阻塞项 1：硬超时异常分类与调用预算边界
+========================================================================
+1. 问题
+- 第十七轮伪代码 `except TimeoutError` 不能可靠覆盖 requests.Timeout / socket.timeout（requests.Timeout 不保证是内置 TimeoutError 子类），真实超时可能落入 MODEL_FAILED。
+- 预算计时 t0 放在 read_snapshot 之前，把读锁等待与快照耗时算入「模型调用预算」，与 CALL_BUDGET_EXCEEDED 定义不符。
+
+2. 是否阻塞
+是。
+
+3. 依据
+第十七轮第 3、13、16、17 节；T73–T80；不变量 77–78。
+
+4. 最小修复
+- 新增底层适配层 model_call_adapter(model_caller, inputs, timeout)：只在这一层用 isinstance 把所用 HTTP/SDK 的超时异常类（编码阶段按真实客户端确认，如 requests.exceptions.Timeout、socket.timeout、TimeoutError）统一转换为内部 HardTimeoutError；禁止按异常类名字符串或错误消息文本匹配。
+- update_emotions 只捕获 HardTimeoutError → CALL_TIMEOUT；其余 Exception → MODEL_FAILED。适配层之外的代码不再引用任何具体 HTTP 库异常。
+- 预算计时起点移到调用之前：call_t0 = time.monotonic() 紧接着 model_caller(...)；返回后 elapsed = monotonic()-call_t0 > BUDGET_SEC → CALL_BUDGET_EXCEEDED。预算只量模型调用本身，不含第一把锁读取。
+- 硬超时只能由底层客户端的 timeout 参数实现（且必须约束整个请求实际等待时间）；若编码阶段核实该客户端只能限制单个阶段、无法保证总时长 → 【尚未解决】，不得宣称硬超时成立。
+- 不新增线程、后台任务或强制取消。
+
+5. 对应测试
+T73（真实底层超时统一归 CALL_TIMEOUT）；T74（永久阻塞由底层 timeout 结束等待）；T75（不同底层超时异常归类一致）；T78（预算不含第一次快照读取耗时）；T79（超预算未触发底层超时 → CALL_BUDGET_EXCEEDED）；T80（普通异常 → MODEL_FAILED）；新增 T130（适配层只转换白名单异常类型，其它原样上抛为 MODEL_FAILED）；T131（伪 TimeoutError 同名字符串异常不归 CALL_TIMEOUT）。
+
+6. 修复后能否冻结
+设计规则可冻结。底层客户端是否真正支持总硬超时，编码阶段核实；核实前不得宣称已具备。
+
+========================================================================
+二、阻塞项 2：new_candidate_dedup 未定义变量与诊断流向
+========================================================================
+1. 问题
+第十七轮伪代码 new_candidate_dedup 内 dropped 未初始化、未传参；出现重复 NEW 候选时 NameError；调用方 merge_actions 又期待其返回独立诊断列表。
+
+2. 是否阻塞
+是（确定性运行错误）。
+
+3. 依据
+第十七轮第十三节 new_candidate_dedup 与 merge_actions。
+
+4. 最小修复
+- 函数内初始化 dropped = []；返回 (out, dropped)；不改输入；不写库。
+- 重复候选每条产生一条规范诊断 {op:"add_new", target_id:"", reason:"duplicate_new", category:"REJECTED"}。
+- 聚合统一由 aggregate_diag() 完成（本轮补该函数定义）。
+- 对第十七轮全部函数做同类静态检查（见本节末清单）：已发现并修复——new_candidate_dedup 的 dropped 未初始化；补充 aggregate_diag、dedupe_keep_order、derive_cause_sig、state_get/state_set 的声明性说明（后三个为系统既有/此前设计辅助函数，不进情绪系统核心逻辑）。
+
+5. 对应测试
+T97（重复 NEW 诊断正确无异常）；T99（排列变化诊断一致）；T83（参数与变量流向）；新增 T132（静态检查：全部函数局部变量使用前已定义、实参与形参一致、返回值解包一致）。
+
+6. 修复后能否冻结
+可以。不再扩展候选去重机制。
+
+========================================================================
+三、阻塞项 3：CLOCK_SKEW 未来时间戳校验无执行路径
+========================================================================
+1. 问题
+第十七轮只写了文字规定与 T120，但 validate_emotion(e) 无 now 参数，read_snapshot 与第二把锁都未执行 timestamp <= now+CLOCK_SKEW 检查。
+
+2. 是否阻塞
+是（时间戳损坏检测与衰减安全）。
+
+3. 依据
+第十七轮第 6、13、16、17 节；T110–T121；不变量 85–87。
+
+4. 最小修复
+- 结构校验（validate_emotion/validate_tombstone，无 now，含 since_ts<=last_ts、since_ts<=last_decay_ts、非负）与时间窗口校验分开。
+- 新增 validate_timestamp_window(items, tombs, now)：对每条 active 的 since_ts、last_ts、last_decay_ts 与每条 tombstone 的 cleared_ts 检查 v <= now + CLOCK_SKEW；任一超出 → 返回 "CORRUPT_SCHEMA"。
+- 第一次 read_snapshot 与第二把锁重读后都调用同一函数；失败则 ok=False、"CORRUPT"，整轮暂停不写任何情绪 key。
+- 合法的未来时间戳（≤窗口）：不改原值、不倒退、elapsed<=0 不衰减不写。
+- 明确不把 last_decay_ts > last_ts 判为非法（第十七轮已允许）。
+- 下界由结构校验保证：所有时间戳 >= 0；不设历史下界（事件可很老）。
+
+5. 对应测试
+T110、T111、T112、T114、T120（两把锁都拦截）、T121；新增 T133（第一把锁越窗 → CORRUPT，不调模型）；T134（第二把锁越窗 → CORRUPT，不写库）；T135（since_ts/last_ts/last_decay_ts/cleared_ts 四个字段分别越窗都被拦）；T136（last_decay_ts > last_ts 合法，不被窗口校验误判）。
+
+6. 修复后能否冻结
+可以。CLOCK_SKEW=300 作为 v1 经验常量冻结，实施阶段观察。
+
+========================================================================
+四、阻塞项 4：seq 校验与字典键一致性
+========================================================================
+1. 问题
+validate_final_state 只查 seq 非负整数；未查 final_seq == 旧 seq + 本轮分配数，未查 dict_key == emotion["id"]，未查新分配 ID 与既有 ID 不冲突。
+
+2. 是否阻塞
+是（ID 永不复用与 seq 单调性）。
+
+3. 依据
+第十七轮第 9、12、13、16、17 节；T122、T125、T126、T129；不变量 88。
+
+4. 最小修复
+- assign_ids 返回 (out, final_seq, n_new) 或 None；n_new 为实际分配数。
+- validate_final_state(items, tombs, seq, old_seq_state, n_new, prev_ids)：
+  a. 每个 dict 的 key == e["id"]；
+  b. active 内 ID 唯一（字典 key 天然唯一，再加 e["id"] 去重断言）；
+  c. tombstone 内 ID 唯一；
+  d. active ∩ tombstone = ∅；
+  e. 若 old_seq_state 有效（ok 且 value 非 None）：seq == old_seq_state.value + n_new；n_new==0 时 seq 保持原值；
+  f. 若旧 seq 无效/MISSING：n_new 必须为 0，且 seq 必须为 None（保持 MISSING，不补写）；
+  g. 每条新建条目 id 不在 prev_ids（旧 active ID ∪ 旧 tombstone ID ∪ 已清理墓碑历史集合不可得，故以 prev active∪tomb 与 seq 单调性共同保证；seq 只增不减）；
+  h. 所有 id 的数值部分 < seq。
+- assign_ids 在生成每个新 ID 时检查其不在 prev_ids ∪ 已生成集合；冲突 → 返回 None → VALIDATION_FAILED，不删除墓碑、不改 seq 绕过。
+
+5. 对应测试
+T122、T125、T126、T129；新增 T137（dict key 与 e["id"] 不一致 → 提交前拒）；T138（final_seq 与 old+n 不一致 → 拒）；T139（MISSING seq 且 n_new=0 → seq 仍为 None，不补写）；T140（新 ID 与既有墓碑 ID 冲突 → VALIDATION_FAILED，墓碑不被删）。
+
+6. 修复后能否冻结
+可以。不再增加新的 ID 分配机制。
+
+========================================================================
+五、阻塞项 5：墓碑 message_keys「最近三个」与字典序截断不一致
+========================================================================
+1. 问题
+第十七轮用 sorted(...)[-3:] 决定保留哪些键，这是字典序截取，不代表时间上最近；「最近 3 个」描述不成立，可能丢失仍在窗口内的消息键，影响墓碑去重。
+
+2. 是否阻塞
+是（与 msg_key 生命周期、墓碑去重语义冲突）。
+
+3. 依据
+第十七轮第 8、9、12、13 节；T93–T95、T124；不变量 81、88。
+
+4. 最小修复（不新增字段）
+- 统一规则：唯一能表达时间顺序的信息是 active.recent_msgs（保序，按写入先后，已去重）。因此：
+  a. 保留哪 3 个：由 mk_tomb 用「保序序列 = dedupe_keep_order(recent_msgs + [msg_key])」取最后 3 个（真正的最近 3 个），之后才 sorted() 存成 tombstone.message_keys（存储规范化无序）。
+  b. 只有在同一 active 的生命周期内产生墓碑，所以 selection 永远有顺序信息。
+  c. merge_tombstones：在合法状态下同 ID 墓碑不可能出现两次（active 与 tombstone 不相交；被衰减归零的 active 同轮不可再被动作，见第十七轮）。故删除「同 ID 合并取并集」分支：若真的检测到同 ID 已存在，视为数据不一致 → 保留旧墓碑不动、记 diag（op:"merge_tombstones", reason:"tomb_duplicate_id_conflict", category:"REJECTED"）、并让 validate_final_state 失败（因为最终列表将含重复 ID），整轮不提交。不猜测顺序、不假装字典序等于时间序。
+  d. 历史兼容：线上尚无任何墓碑数据（已核实无实现），不存在需要恢复顺序的旧数据；若实施时发现旧数据，按「部署前只读检查发现非空 → 暂停并单独授权」处理（第十七轮既有边界）。
+  e. 不新增时间戳字段。
+- 结论：v1 规则是「selection 依据 recent_msgs 保序，存储按字典序规范化」，不再使用「最近三个」这个含混说法描述存储顺序。
+
+5. 对应测试
+T93、T94、T124（按新规则修订预期：message_keys 内容为保序末尾 3 个的排序结果）；新增 T141（随机 UUID 状 msg_key：验证保留集合是写入序最后 3 个而非字典序最后 3 个）；T142（同批输入顺序不改变 active.recent_msgs 的结果——动作顺序由系统固定）；T143（同 ID 墓碑重复 → 冲突不提交，VALIDATION_FAILED，旧墓碑不变）。
+
+6. 修复后能否冻结
+可以（selection 规则与可用数据一致；同 ID 合并不再做假合并）。
+
+========================================================================
+六、阻塞项 6：evidence 语义未在动作路径闭合
+========================================================================
+1. 问题
+第十七轮规定 evidence=[msg_key]（系统生成），但 merge_actions 的 strengthen/soften 只追加 recent_msgs，不碰 evidence；导致 evidence 实际只记录创建时消息，与「msg_key 生命周期」混写。
+
+2. 是否阻塞
+是（schema 闭合但数据语义不闭合）。
+
+3. 依据
+第十七轮第 8、10、12、13 节；T81、T101–T109；不变量 83。
+
+4. 最小修复：选择方案 A
+- evidence 语义收窄为：**事件创建时的来源消息键**（仅 add_new 时由系统写入 [msg_key] 或 []，之后永不改变）。
+- 后续 strengthen/soften 只更新 recent_msgs（成功动作的消息窗口），不追加 evidence。
+- clear 时墓碑 message_keys 由 recent_msgs + 当前 msg_key 派生（不等于 evidence）。
+- 同步修改第十节与 msg_key 生命周期描述：evidence ≠ 全部关联消息；recent_msgs 才是成功动作窗口；message_keys 是结束时派生。
+- evidence 仍由系统生成，模型不提供；不写原文；事务失败回滚不变。
+- 理由：方案 B 会让 evidence 与 recent_msgs 内容重复（重复存同样 3 个键），无信息增益；A 保留「来源」这一独立信息，且改动最小（只改文档与语义，不改已有动作路径，仅删去未来可能的追加设想）。
+
+5. 对应测试
+T81、T101–T109；新增 T144（NEW 后 strengthen：evidence 仍为创建键，recent_msgs 变化）；T145（NEW 后 soften：同上）；T146（clear 后 tombstone.message_keys 来自 recent_msgs+当前键，与 evidence 无关）；T147（事务回滚 evidence 无变化）。
+
+6. 修复后能否冻结
+可以。语义唯一，不再为 evidence 增加机制。
+
+========================================================================
+七、修订后的完整伪代码
+========================================================================
+  class HardTimeoutError(Exception): pass
+
+  _TIMEOUT_TYPES = (TimeoutError, socket.timeout, requests.exceptions.Timeout)  # 编码阶段按真实客户端确认
+
+  def model_call_adapter(model_caller, inputs, timeout):
+      # 只做异常归一：白名单类型 → HardTimeoutError；其余原样上抛
+      try:
+          return model_caller(inputs, timeout=timeout)
+      except _TIMEOUT_TYPES as e:
+          raise HardTimeoutError(str(type(e).__name__)) from e
+
+  def dedupe_keep_order(seq):
+      seen=set(); out=[]
+      for x in seq:
+          if x not in seen: seen.add(x); out.append(x)
+      return out
+
+  def validate_timestamp_window(items, tombs, now):
+      lim = now + CLOCK_SKEW
+      for e in items:
+          for k in ("since_ts","last_ts","last_decay_ts"):
+              v = e.get(k)
+              if not isinstance(v, int) or v < 0 or v > lim:
+                  return "CORRUPT_SCHEMA"
+      for t in tombs:
+          v = t.get("cleared_ts")
+          if not isinstance(v, int) or v < 0 or v > lim:
+              return "CORRUPT_SCHEMA"
+      return None
+
+  def derive_cause_sig(cause):
+      # 系统辅助：规范化并截断为 ≤64，仅参考，不用于判断身份
+      return re.sub(r"\s+"," ", cause).strip()[:64]
+
+  def diag(op, target_id, reason, category):
+      return {"op": op, "target_id": target_id, "reason": reason, "category": category}
+
+  def aggregate_diag(dropped):
+      m = {}
+      for d in dropped:
+          k = (d["reason"], d["target_id"], d["op"], d["category"])
+          m[k] = m.get(k, 0) + 1
+      out = []
+      for k in sorted(m):
+          reason, tid, op, cat = k
+          out.append({"op": op, "target_id": tid, "reason": reason, "category": cat, "count": m[k]})
+      return out
+
+  def validate_emotion(e):
+      # 结构校验（无 now）：exact keys == EMOTION_KEYS；逐字段类型/范围；since_ts<=last_ts；since_ts<=last_decay_ts；
+      # evidence list[str] 0..3 非空唯一；recent_msgs list[str] 0..3 非空唯一保序；id 格式；不检查未来窗口
+      return ...  # 完整规则同第十七轮第 12 节，仅明确不含 now
+
+  def validate_tombstone(t):
+      # exact keys == {id,kind,message_keys,cause_sig,cleared_ts}；message_keys sorted 唯一 ≤3；cleared_ts>=0
+      return ...
+
+  def read_snapshot(now, lock):
+      with lock:
+          ne = normalize_state_list(parse_state_list(state_get("emotions"), "emotions"))
+          nt = normalize_state_list(parse_state_list(state_get("emotion_tombstones"), "tombstones"))
+          sseq = parse_seq_state(state_get("emotion_seq"))
+      if not ne["ok"] or not nt["ok"]:
+          log_event("corrupt", e=ne["key_source"]+"/"+str(ne["content_status"]), t=nt["key_source"]+"/"+str(nt["content_status"]))
+          return {"ok": False, "status": "CORRUPT", "now": now}
+      bad = validate_timestamp_window(ne["items"], nt["items"], now)
+      if bad is not None:
+          log_event("corrupt", reason=bad, stage="first_lock")
+          return {"ok": False, "status": "CORRUPT", "now": now}
+      if ne["was_missing"] or nt["was_missing"]:
+          log_event("missing", e_missing=ne["was_missing"], t_missing=nt["was_missing"])
+      _, decayed, decay_tombs, zero_ids = build_view_full(ne["items"], nt["items"], now)
+      items_view = [e for e in decayed if e["id"] not in zero_ids]
+      tombs_view = clean_tombs_sorted(nt["items"], now)
+      return {"ok": True, "items": ne["items"], "tombs": nt["items"], "seq_state": sseq,
+              "view": {"items": items_view, "tombstones": tombs_view}, "now": now}
+
+  def new_candidate_dedup(news_sorted, now, msg_key):
+      out=[]; dropped=[]; seen=set()
+      for a in news_sorted:
+          k=(a["kind"], a["valence"], a["confidence"], a["cause"])
+          if k in seen:
+              dropped.append(diag("add_new","","duplicate_new","REJECTED")); continue
+          seen.add(k)
+          out.append({"kind":a["kind"],"valence":a["valence"],"confidence":a["confidence"],"cause":a["cause"],
+                      "evidence":[msg_key] if msg_key else [],
+                      "recent_msgs":[msg_key] if msg_key else [],
+                      "since_ts":now,"last_ts":now,"last_decay_ts":now,"decay_source":DECAY_RULE_ID,
+                      "status":"active","raised":False,"raise_count":0,"rev":1,"intensity":1,"source":"model"})
+      return out, dropped
+
+  def mk_tomb(e, msg_key, now):
+      ordered = dedupe_keep_order(e["recent_msgs"] + ([msg_key] if msg_key else []))
+      latest3 = ordered[-RECENT_CAP:]                       # 时间序最近 3 个（recent_msgs 保序）
+      return {"id":e["id"],"kind":e["kind"],"message_keys":sorted(latest3),
+              "cause_sig":derive_cause_sig(e["cause"]),"cleared_ts":now}
+
+  def merge_tombstones(existing_clean, decay_tombs, act_tombs, now):
+      out=[]; seen=set(); conflict=False
+      for t in existing_clean + decay_tombs + act_tombs:
+          if t["id"] in seen:
+              conflict=True                                              # 不猜测顺序、不合并覆盖
+              log_diag(diag("merge_tombstones", t["id"], "tomb_duplicate_id_conflict", "REJECTED"))
+              continue
+          seen.add(t["id"]); out.append(dict(t))
+      return out, conflict
+
+  def assign_ids(items, pending, final_tombs, prev_ids, seq_state):
+      out={k:dict(v) for k,v in items.items()}
+      used=set(out) | set(prev_ids) | {t["id"] for t in final_tombs}
+      n_new=0
+      if pending:
+          if not seq_state["ok"] or seq_state["value"] is None: return None
+          nxt=seq_state["value"]
+          for p in pending:
+              cid="evt_%04d" % nxt
+              if cid in used or int(cid.split("_")[1]) >= nxt: return None
+              out[cid]={**p, "id":cid}
+              used.add(cid); nxt+=1; n_new+=1
+          final_seq=nxt
+      else:
+          final_seq=seq_state["value"] if (seq_state["ok"] and seq_state["value"] is not None) else None
+      return out, final_seq, n_new
+
+  def validate_final_state(items, tombs, seq, old_seq_state, n_new, prev_ids):
+      for k,e in items.items():
+          if k != e.get("id"): return False
+          if not validate_emotion(e): return False
+      tids=[t["id"] for t in tombs]
+      if len(tids)!=len(set(tids)): return False
+      if set(items) & set(tids): return False
+      for t in tombs:
+          if not validate_tombstone(t): return False
+      old_ok = old_seq_state["ok"] and old_seq_state["value"] is not None
+      if old_ok:
+          if seq is None or seq != old_seq_state["value"] + n_new: return False
+      else:
+          if n_new != 0: return False
+          if seq is not None: return False
+      if n_new:
+          for k in items:
+              if k in prev_ids: return False
+              try: num=int(k.split("_")[1])
+              except: return False
+              if not (0 <= num < seq): return False
+      return True
+
+  def update_emotions(msg_key, model_caller):
+      now=int(time.time())
+      try:
+          snap=read_snapshot(now, EMOTION_LOCK)
+          if not snap["ok"]: return {"status":"CORRUPT"}
+          model_state="OK"; raw_acts=[]
+          call_t0=time.monotonic()                              # 预算只量模型调用
+          try:
+              raw_acts=model_call_adapter(model_caller, build_model_inputs(snap), HARD_TIMEOUT_SEC)
+          except HardTimeoutError:
+              model_state="CALL_TIMEOUT"
+          except Exception:
+              model_state="MODEL_FAILED"
+          if model_state=="OK" and (time.monotonic()-call_t0) > BUDGET_SEC:
+              model_state="CALL_BUDGET_EXCEEDED"
+          if model_state!="OK": raw_acts=[]
+          valid, rejected = sanitize_actions(raw_acts) if model_state=="OK" else ([],[])
+          with EMOTION_LOCK:
+              ne=normalize_state_list(parse_state_list(state_get("emotions"),"emotions"))
+              nt=normalize_state_list(parse_state_list(state_get("emotion_tombstones"),"tombstones"))
+              if not ne["ok"] or not nt["ok"]: return {"status":"CORRUPT"}
+              if validate_timestamp_window(ne["items"], nt["items"], now) is not None:
+                  log_event("corrupt", reason="timestamp_window", stage="second_lock"); return {"status":"CORRUPT"}
+              sseq=parse_seq_state(state_get("emotion_seq"))
+              view, decayed, decay_tombs, zero_ids = build_view_full(ne["items"], nt["items"], now)
+              view = {"items":[e for e in decayed if e["id"] not in zero_ids], "tombstones": clean_tombs_sorted(nt["items"], now)}
+              if model_state=="OK" and snapshot_is_stale(snap["view"], view, snap["seq_state"], sseq):
+                  model_state="STALE"; valid=[]; rejected=[]
+              if model_state=="OK":
+                  chosen, refs, news, d0 = deterministic_group_actions(valid)
+                  items2, tomb_act, d1, pending = merge_actions(now,msg_key,decayed,view["tombstones"],chosen,refs,news,sseq)
+              else:
+                  chosen, refs, news, d0 = [],[],[],[]
+                  items2, tomb_act, d1, pending = {e["id"]:dict(e) for e in decayed}, [], [], []
+              dropped = d0 + d1 + rejected
+              final_tombs, conflict = merge_tombstones(view["tombstones"], decay_tombs, tomb_act, now)
+              if conflict: return {"status":"VALIDATION_FAILED"}
+              prev_ids = {e["id"] for e in ne["items"]} | {t["id"] for t in nt["items"]} | {t["id"] for t in view["tombstones"]}
+              res = assign_ids(items2, pending, final_tombs, prev_ids, sseq)
+              if res is None: return {"status":"VALIDATION_FAILED"}
+              final_items, final_seq, n_new = res
+              if not validate_final_state(final_items, final_tombs, final_seq, sseq, n_new, prev_ids):
+                  return {"status":"VALIDATION_FAILED"}
+              persist_emotions_tx(final_items, final_tombs, final_seq)
+              log_actions(model_state, aggregate_diag(dropped))
+              return {"status": model_state}
+      except Exception:
+          log_event("unexpected_exception"); return {"status":"ERROR"}
+
+  def persist_emotions_tx(items, tombs, seq):
+      con=db(); con.isolation_level=None
+      try:
+          con.execute("BEGIN IMMEDIATE")
+          state_set(con,"emotions", json.dumps(list(items.values()), ensure_ascii=False, sort_keys=True))
+          state_set(con,"emotion_tombstones", json.dumps(tombs, ensure_ascii=False, sort_keys=True))
+          if seq is not None:
+              state_set(con,"emotion_seq", str(seq))    # 无 NEW 且 seq 缺失时绝不补写
+          con.execute("COMMIT")
+      except Exception:
+          try: con.execute("ROLLBACK")
+          except Exception: log_event("rollback_failed")
+          raise
+      finally: con.close()
+
+说明：
+- merge_actions 中 strengthen/soften 成功只更新 recent_msgs（不碰 evidence）；mk_tomb 用 recent_msgs+msg_key 的保序末尾 3 个；evidence 只在 new_candidate_dedup 写一次。
+- merge_tombstones 从「取并集截断」改为「重复 ID 报冲突不提交」，因为合法状态不会出现同 ID 墓碑两条。
+- clean_tombs_sorted(tombs, now)：先去除过期（(now-cleared_ts)>=TOMBSTONE_WIN 且 cleared_ts<=now），再按 id 排序返回副本（此前既有函数，行为不变）。
+
+========================================================================
+八、测试修订与新增（T130 起）
+========================================================================
+修订（含义不变，仅修预期/接线）：
+- T73/T75：经 model_call_adapter 后统一 HardTimeoutError → CALL_TIMEOUT。
+- T78：预算计时仅覆盖 model_caller 调用（把快照读取人为延时 10s，预算不受影响）。
+- T97：重复 NEW 走 new_candidate_dedup 内部 dropped。
+- T124：同 ID 墓碑不再合并：改为冲突不提交（见 T143）。
+- T120：第一把锁与第二把锁都执行窗口校验。
+新增：
+T130：适配层白名单异常（TimeoutError/socket.timeout/requests.Timeout）→ HardTimeoutError；ValueError → 原样上抛为 MODEL_FAILED。
+T131：自定义的「TimeoutError 同名」字符串或伪造类不归 CALL_TIMEOUT（禁止字符串匹配）。
+T132：静态检查——所有函数局部变量先定义后使用、实参与形参匹配、返回解包一致。
+T133：第一把锁 timestamp > now+300 → CORRUPT，不调模型。
+T134：第二把锁 timestamp 越窗 → CORRUPT，不写库。
+T135：since_ts、last_ts、last_decay_ts、cleared_ts 各自越窗都拦。
+T136：last_decay_ts > last_ts（≤窗口）合法，不误判。
+T137：items dict key ≠ e["id"] → VALIDATION_FAILED，不提交。
+T138：final_seq ≠ old_seq + n_new → 拒。
+T139：seq MISSING 且 n_new=0 → 不写 emotion_seq（保持缺失）。
+T140：新 ID 与既有墓碑 ID 冲突 → VALIDATION_FAILED，墓碑不删。
+T141：UUID 状 msg_key 场景：保留的 message_keys = recent_msgs 保序最后 3 个的排序结果，不依赖字典序。
+T142：动作输入排列变化不改变 recent_msgs 最终序列与保留集合。
+T143：同 ID 墓碑重复 → tomb_duplicate_id_conflict，返回 VALIDATION_FAILED，旧墓碑不变。
+T144：NEW 后 strengthen：evidence 保持创建键，recent_msgs 追加。
+T145：NEW 后 soften：同上。
+T146：clear 后 tombstone.message_keys 由 recent_msgs+msg_key 派生，与 evidence 独立。
+T147：事务回滚时 evidence 无已提交变化。
+（每项按格式：初始、输入、冻结时间、步骤、预期三 key、status、dropped、日志、不变量。）
+
+========================================================================
+九、不变量
+========================================================================
+1–89 保留。修订条目：
+- 83（evidence）：修订为「evidence 为必填可空 list[str]，仅表示事件创建来源（add_new 时写 [msg_key] 或 []），之后不追加；由系统生成，模型不产出；tombstone 无 evidence」。
+- 88（最终状态）：补充「validate_final_state 必须校验 dict_key==id、active∩tomb=∅、tomb ID 唯一、seq==old+n_new、旧 seq 缺失则 n_new=0 且 seq 不补写、新 ID 不在 prev_ids」。
+新增 90 起：
+90. 超时异常只经 model_call_adapter 白名单 isinstance 归一化为 HardTimeoutError；禁止字符串/类名匹配；其余异常一律 MODEL_FAILED。
+91. 模型调用预算计时起点紧邻 model_caller 调用之前，只覆盖模型调用，不含第一把锁读取。
+92. 时间窗口校验独立于结构校验：validate_timestamp_window(items, tombs, now) 在校验前与第二把锁重读后各执行一次；任一字段 > now+CLOCK_SKEW → CORRUPT 整轮暂停；不把 last_decay_ts>last_ts 判非法。
+93. 墓碑 message_keys 保留集合由 recent_msgs 保序末尾 3 个决定，存储时才排序；同 ID 墓碑重复视为冲突，不合并、不覆盖、不提交。
+94. 所有函数局部变量先定义后使用；new_candidate_dedup 独立返回自身 dropped，不依赖外部变量。
+
+映射表：
+| 不变量 | 函数 | 测试 |
+|--------|------|------|
+| 90 | model_call_adapter / update_emotions | T73,T75,T130,T131 |
+| 91 | update_emotions | T78,T79 |
+| 92 | validate_timestamp_window / read_snapshot / update_emotions | T120,T133–T136 |
+| 93 | mk_tomb / merge_tombstones / assign_ids / validate_final_state | T124,T141–T143 |
+| 94 | new_candidate_dedup / 全部函数 | T97,T132 |
+
+========================================================================
+十、六项闭合状态与冻结判断
+========================================================================
+| 阻塞项 | 状态 | 仍依赖 |
+|--------|------|--------|
+| 1 超时分类与预算边界 | 设计闭合 | 编码阶段核实底层客户端是否支持总硬超时（【待编码阶段核实】） |
+| 2 new_candidate_dedup 变量与诊断 | 闭合 | 无 |
+| 3 时间戳窗口执行路径 | 闭合 | 无；300 为经验常量，实施观察 |
+| 4 seq 与字典键校验 | 闭合 | 无 |
+| 5 墓碑 message_keys 保留规则 | 闭合 | 无；线上无旧墓碑（无实现） |
+| 6 evidence 语义（方案 A） | 闭合 | 无 |
+
+实施测试阶段观察项（非阻塞，不再开设计轮）：底层 timeout 实测、CLOCK_SKEW=300 适用性、衰减/容量参数调优、各入口 msg_key 格式统一、同步调用最长 60s 体验、单进程锁限制、旧 evidence 若存在需单独授权迁移。
+
+整体判断（按第十八轮指令第九节）：
+「Phase 2 核心设计已达到可冻结状态。后续剩余事项属于编码阶段核实或实施测试阶段验证，不再要求继续进行纯设计修订。」
+
+「Phase 2 设计冻结不代表 Phase 2 已获实施授权。未经用户明确授权，不得修改代码、数据库、提示词、记忆或线上配置。」
+
+最终状态：【纯设计修订，未实施，未测试，未获 Phase 2 实施授权】
+- 未修改代码、数据库、提示词、记忆或线上配置。
+- 未执行任何测试。
+- Phase 2 情绪系统仍未获授权实施。
+
+（全文完）

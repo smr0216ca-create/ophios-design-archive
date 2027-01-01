@@ -1,0 +1,729 @@
+Ophios（玄逸）情绪系统 · 第十四轮设计修订稿（纯设计，未实施）
+======================================================================
+日期：2027-01-02
+状态声明：本轮仅完成设计审查。未修改代码、数据库、提示词、记忆或线上配置，未执行测试，未上线。Phase 2 情绪系统仍未获授权实施；第十四轮设计完成不代表获得实施授权，后续第十四轮审查通过也不代表拿到实施授权。
+本轮范围：基于《第十三轮设计修订稿（纯设计，未实施）》第二版，逐项处理第十三轮未闭合的正确性问题：round(x,2) 有损舍入、宽松类型转换掩盖损坏、第二把锁重复衰减、投影字段依赖不全、ID/重复键/排序边界、异常隔离、stale 与动作校验职责。不推翻第十三轮核心方案（规范化内存投影、冻结 now、模型输入=投影比较=第二把锁基座同一衰减视图、纯时间衰减不 bump rev、墓碑内容变化可检测、SQLite 只承诺本进程 EMOTION_LOCK 范围、无新增持久化、模型锁外、stale 整批作废、ID 永不复用/seq 权威）。
+严格分栏：【已核实源码】（只能陈述检查过的线上事实）／【此前设计】（第八至十三轮已明确的设计约束，未实现）／【本轮新增设计】（尚未实现）。
+不虚构任何未检查的源码函数、字段或行为；无法从源码或档案确认的，一律标「待编码阶段核实」。
+
+授权边界（不变）
+- 已批准：Phase 0、Phase 1。
+- 未授权：Phase 2 情绪系统、Phase 3 自我画像、Phase 4 主动联系、Phase 5 其他入口。
+
+==============================================================
+〇、已核实源码事实（本轮复核，2027-01-02）
+==============================================================
+- 线上 server.py（/opt/ophios/server.py，9465 行）全文检索无 EMOTION_LOCK / emotions / emotion_tombstones / emotion_seq / update_emotions / sweep_emotions / snapshot_is_stale / read_snapshot / apply_time_decay / merge_actions 等任何命中；情绪相关仅旧 state_get/state_set("mood", …)（server.py:5914 / 5927 / 6401 / 7160）。
+- state 表 k TEXT PRIMARY KEY, v TEXT（server.py:87）；state_get/state_set 各自新连接独立提交（639–645）。
+- db() = sqlite3.connect(DB_PATH, timeout=10)，未设 isolation_level、无显式 BEGIN；默认 isolation_level="" 下 SELECT 不开启事务（第三节已核实语义）。
+- 结论：不存在任何「情绪模型输入代码」「apply_time_decay 代码」「emotions 存储结构」可核实；本轮所有 schema、精度、字段类型均属【本轮新增设计】，第十三轮说的「离散档位」并无源码依据——本轮如实撤回该说法，改为由本轮的严格 schema 显式定义。
+
+==============================================================
+一、第十三轮遗留问题逐项审查表
+==============================================================
+| # | 第十三轮做法 | 问题 | 本轮结论 |
+|---|------------|------|---------|
+| 1 | _num2 = round(x,2) 后参与投影比较 | 若模型看的是未舍入原值，0.731 与 0.734 投影同值 → 真实输入变化被吞 → stale 漏检 | 漏洞成立。删除 round(x,2)；见第二节 |
+| 2 | canonical 里 str()/bool()/int() 宽松转换 | "false"→True、2.8→2、"abc"→['a','b','c']、123 与 "123" 合并，损坏被伪装合法 | 漏洞成立。规范化前必须先过严格 schema 校验，见第三、五节 |
+| 3 | 第二把锁 apply_time_decay 调两次（一次给 merge，一次在 snapshot_is_stale 内） | 依赖隐含纯函数假设；两次结果若不同则 stale 比较与动作基座不一致 | 漏洞成立（维护风险）。改为只算一次 latest_view 并复用，见第四节 |
+| 4 | 投影以「非模型输入」为由排除 last_ts 等 | 未审查动作执行/衰减/事务是否读取这些字段 | 补完整字段依赖表，确定最小充分投影，见第五节 |
+| 5 | id 转 str 排序、无唯一性/重复键校验 | 重复 ID、active 与 tombstone 撞 ID、重复 JSON 键、123 vs "123" 均未处理 | 补 ID 格式与唯一性规则、严格 JSON 解析，见第六节 |
+| 6 | 第一把锁没有完整异常边界伪代码 | 可能异常冒泡、锁未释放、部分写 | 补全异常隔离与 finally 释放，见第七节、第九节 |
+| 7 | stale 与 merge_actions 两层职责仅概述 | 拒绝条件、冲突影响、顺序未逐项列清 | 补职责边界表，见第八节 |
+| 8 | 墓碑内容变化可检测 | 已成立，保留 | 沿用 |
+| 9 | 冻结 now / 纯衰减不 bump rev / 模型输入=衰减视图 | 已成立，保留 | 沿用 |
+| 10 | read_snapshot 一致性只承诺本进程 EMOTION_LOCK | 已改正，保留 | 沿用 |
+
+==============================================================
+二、round(x, 2) 是否会造成 stale 漏检 —— 最终结论
+==============================================================
+2.1 逐项回答指令 7 问
+1. 第十二轮模型实际收到的 intensity 是整数/浮点/其他？——【已核实】源码无情绪系统，不存在模型输入代码；【此前设计】第十二轮只定义「intensity 0~3」，未定义数据类型。故答案：待编码阶段核实；本轮用 schema 显式定为整数档位（见第三节）。
+2. confidence 的真实数据类型/范围/精度？——【已核实】无源码可查。【本轮新增设计】定为有限实数 [0,1]（允许任意双精度值），属连续字段。
+3. 「离散档位」是否有真实数据结构/模型输入代码依据？——没有。第十三轮该理由不成立，本轮明确撤回，不再以「离散档位」为舍入辩护。
+4. 若 confidence 允许连续值，round(x,2) 是否漏检？——会。0.731 vs 0.734 均变 0.73，投影相等，stale 不触发，模型依 0.731 产出动作却执行在 0.734 上。属于信息丢失，不是碰撞，必须修。
+5. apply_time_decay 是否可能产生两位小数以外的有效差异？——【此前设计】时间衰减只作用于 intensity（整数档位：按衰减时长按档位下降），不作用于 confidence；即便将来对连续字段做衰减，两位小数仍会吞掉 <0.01 的真实差异。设计上禁止对连续字段做任何舍入。
+6. 模型提示词是否会看到原始值而非投影舍入值？——【此前设计】模型输入由 active_view 序列化而来，第十三轮未规定先舍入再喂模型，因此模型看到原值、投影看舍入值 → 两边不一致。这正是漏洞成因。
+7. JSON 序列化前后的数值表示是否会变？——Python json.dumps 对 IEEE-754 double 输出往返最短表示（repr 等价），同一 double 序列化确定可复现；整数值 2 与 2.0 会分别输出 2 与 2.0（类型区分，不丢信息）。只要 schema 固定类型（intensity 为 int，confidence 为 float），同一值两次序列化逐字节相同。
+
+2.2 方案比较与取舍
+A. 投影保留模型实际收到的完整数值，不舍入。—— 正确性满足，但只解决了投影侧；若衰减计算存在浮点尾差（例如将来连续字段衰减 0.1 三次 ≠ 0.3），两侧同一 raw 同一 now 计算是确定性的、结果相同，不产生误报；唯一风险是「不同计算顺序得不同尾差」，由 B 消除。
+B. 模型输入本身统一使用规范化后的数值，保证模型看到的值与投影比较的值完全一致。—— 保证「所见即所比」，不会出现投影吞掉模型可见变化。单独用时若规范化本身有损（舍入），模型也看到舍入值 → 一致但丢了原始精度；需与「不做有损舍入」合用。
+C. 仅对源码/数据结构严格定义为离散的字段做离散规范化，连续字段保留足够精度。—— 思路对，但当前没有源码可依据；本轮由 schema 显式把 intensity 定为整数档位（离散），confidence 定为连续 double 不舍入，正好落入 C。
+D. 其他：不做规范化只比较原始 dict 顺序敏感 → 换序误报，不采用。
+
+最终取舍：A + B + C 合并为一条规则：
+- 删除 _num2，任何模型可见字段都不做舍入。
+- 模型输入就是规范化投影里的同一份值（同一 active_view 直接序列化喂模型；投影由同一值构造），模型看到什么、stale 比什么完全一致。
+- 唯一允许的规范化是「类型明确 + 无损」的：列表按成员排序、对象键 sort_keys、int 保持 int、float 保持原 double 不舍入；schema 不通过则整轮暂停（见第三节），不做「先舍入再校验」。
+- 如果编码阶段需要引入数值容差（例如未来对某连续字段衰减），必须改为「模型输入与投影都使用同一个规范化后的值」，并单独审查，不得偷偷 round。
+
+2.3 关于「浮点表示噪声 vs 真实数值变化」
+- 本轮设计内，出现浮点尾差的可能路径只有一条：连续字段经过时间衰减。当前设计时间衰减只作用于整数 intensity，故没有该路径；confidence 等连续字段只被动作整体改写，两次读取同一存储 double 精确相等。
+- 因此「不舍入」在本设计里不会引入浮点噪声误报；若编码期发现某衰减需要对连续字段计算，则按 2.2 最后一条处理，并在下一轮设计里明确容差口径。
+
+==============================================================
+三、严格数据结构校验（问题二）
+==============================================================
+3.1 三态定义
+- MISSING：state 表该 k 行不存在。emotions / emotion_tombstones 视为 []；emotion_seq 视为缺失（禁 NEW，S2）。
+- VALID：JSON 语法正确 + 严格解析成功 + 根节点为 list + 每条记录通过完整 schema 校验 + 唯一性/冲突规则通过。
+- CORRUPT：其余一切（JSON 语法错误、重复键、NaN/Infinity、根节点非 list、记录非 dict、字段缺失或类型/范围错误、ID 非法或重复、active 与 tombstone 撞 ID 等）。CORRUPT 时保留原始文本不覆盖、不写任何情绪 key、整轮暂停并记错误码。**JSON 语法正确但结构错误 = CORRUPT，不是空列表。**
+
+3.2 严格 JSON 解析
+- 用 json.loads(v, parse_constant=_reject, object_pairs_hook=_no_dup)：
+  · parse_constant 遇到 NaN / Infinity / -Infinity 直接抛错 → CORRUPT（6 号问题）。
+  · object_pairs_hook 检测重复键：若同一对象出现重复键 → 抛错 → CORRUPT（不静默后者覆盖前者）。
+- JSON 根节点必须为 list；元素必须为 dict（非 dict → CORRUPT）。
+- 不使用 eval / ast / 宽松解码；UTF-8 解码失败 → CORRUPT。
+
+3.3 emotion schema（存入 state key "emotions" 的每条）
+| 字段 | 类型 | 约束 | 允许缺失 | 说明 |
+|------|------|------|---------|------|
+| id | str | ^[1-9][0-9]*$（规范十进制、无前导零、无空白），≥1 | 否 | 与 tombs 不重叠，active 内唯一 |
+| rev | int（非 bool） | ≥1 | 否 | 语义版本 |
+| kind | str | 非空，长度 1–32 | 否 | 情绪类别 |
+| valence | number（int/float，非 bool） | 有限，[-1, 1] | 否 | 效价 |
+| intensity | int（非 bool） | ∈ {1,2,3}（0 不允许存于 active；0 应已 clear 成墓碑） | 否 | 整数档位，离散 |
+| confidence | number（int/float，非 bool） | 有限，[0, 1]，float 不舍入 | 否 | 连续 |
+| cause | str | 长度 ≤ 200 | 否（可为 ""） | 归因 |
+| evidence | list[str] | 每项非空 str，≤3 项，项内不重复 | 否（可为 []） | 证据消息键 |
+| recent_msgs | list[str] | 每项非空 str，≤3 项，项内不重复 | 否（可为 []） | 去重/强化用 |
+| status | str | ∈ {"active","softening"} | 否 | |
+| raised | bool | 严格 JSON 布尔（不接受 "false"/0/1） | 否 | |
+| raise_count | int（非 bool） | ≥0 | 否 | |
+| source | str | 长度 ≤ 64 | 否（可为 ""） | 元数据 |
+| since_ts | int（非 bool） | ≥0 | 否 | 创建时间 |
+| last_ts | int（非 bool） | ≥0 | 否 | 最近更新时间 |
+| last_decay_ts | int（非 bool） | ≥0 且 ≤ last_ts | 否 | 最近衰减记账 |
+| decay_source | str | 长度 ≤ 64 | 否（可为 ""） | 衰减记账 |
+
+说明：所有字段在首次写入时由本设计全量写入，故全部 required；不接受「缺字段用默认值」的宽松路径（缺失即 CORRUPT）。不静默删除异常字段继续处理。
+
+3.4 tombstone schema（state key "emotion_tombstones" 的每条）
+| 字段 | 类型 | 约束 | 允许缺失 |
+|------|------|------|---------|
+| id | str | ^[1-9][0-9]*$，tombstones 内唯一，且不与任何 active id 重叠 | 否 |
+| kind | str | 非空，长度 1–32 | 否 |
+| message_keys | list[str] | 每项非空 str，≤3 项，项内不重复 | 否（可为 []） |
+| cause_sig | str | 长度 ≤ 200 | 否（可为 ""） |
+| cleared_ts | int（非 bool） | ≥0 | 否 |
+
+3.5 emotion_seq 校验（问题二末条）
+- state key "emotion_seq"：值必须是规范十进制整数字符串 ^(0|[1-9][0-9]*)$，且不含空白。
+- 缺失 → S2（禁 NEW，不写 seq）；语法/类型损坏 → S3（禁 NEW，不写 seq，保留损坏原文）；格式正确可读 → S1（可作为水位）。沿用第十一轮 S1–S5 状态表，不在此重复。
+- seq 损坏不得阻止已有情绪更新（只禁止 NEW），也不得扫描 emotions/tombstones 猜水位。
+
+3.6 唯一性与冲突规则
+- active 内 ID 必须唯一，重复 → CORRUPT。
+- tombstone 内 ID 必须唯一，重复 → CORRUPT。
+- active 与 tombstone ID 出现交集 → CORRUPT（违背「ID 永不复用/墓碑 ID 不复活」不变量；无论谁先谁后，都说明数据已坏，整轮暂停，不静默取舍）。
+- recent_msgs / message_keys 内部元素必须是字符串、去重由 schema 强制：出现重复元素 → CORRUPT（不自动去重，避免掩盖写入缺陷）。
+- 禁止用 str(id) 把不同类型合并：id 必须是 str 且通过数字正则；若出现 int 类型 id → CORRUPT（不做 int→str 转换）。
+- 排序前必须先完成 schema 校验：排序只作用在已校验的合法记录上。
+
+3.7 校验失败控制流
+1. 读 raw 文本（3 态：MISSING / 读到文本）。
+2. 严格 JSON 解析 → 失败 CORRUPT。
+3. 根 list + 每条记录 schema 校验 → 失败 CORRUPT。
+4. 唯一性/冲突校验（active、tombstone、交集）→ 失败 CORRUPT。
+5. 全部通过 → 进入 build_view；emotions 或 tombstones 任一方 CORRUPT → 本轮整体暂停：不调模型、不衰减、不写任何 key、不覆盖原文、记 log code（corrupt_json / corrupt_schema）。
+6. 异常隔离：整个 update_emotions 外层 try/except 捕获所有异常，只记日志，不向外抛出 → 主聊天不受阻断（见第七节）。
+
+3.8 对 9 个问题的逐条结论
+1. raised="false" → 类型非法（str）→ CORRUPT，不再 bool() 转 True。
+2. raise_count="2" → 类型非法 → CORRUPT。
+3. raise_count=2.8 → 非 int → CORRUPT，不截断。
+4. recent_msgs="abc" → 非 list → CORRUPT，不按字符拆。
+5. message_keys 同时含 123 与 "123" → 整数项非法 → CORRUPT，不做 str()。
+6. intensity/confidence 为 NaN/Infinity/负数/超范围 → 解析或 schema 拒绝 → CORRUPT。
+7. id 缺失/重复/为空/类型异常 → CORRUPT（详见 3.6）。
+8. 根节点不是 list → CORRUPT。
+9. 单条缺必要字段 → CORRUPT。
+
+==============================================================
+四、第二把锁只计算一次衰减视图（问题三）
+==============================================================
+4.1 逐项回答
+1. apply_time_decay 是否保证不修改传入原始列表/字典？——【此前设计】未写死；【本轮新增设计】强制要求纯函数：不修改入参（深拷贝或新建条目）、不读全局状态、不读当前时间（只能用入参 now）、无随机量。
+2. 是否保证无随机/当前时间/外部状态？——本轮把它列为硬约束，并由 B 方案（只调一次）把影响面降到最低。
+3. 两次调用是否可能产生不同 decay_cleared？——同一实现、同一 (raw, now) 下确定性结果应相同；但若有人在两处之间改了 raw 或 now、或实现含副作用，就可能不同。B 方案从结构上消除「调两次」。
+4. 两次是否因浮点/时间戳类型/默认值不同？——intensity 是整数档位，时间戳是整数，未舍入；理论上无差异，但 B 方案不再依赖这一点。
+5. 是否可能一边用第一次 kept 执行动作、另一边用第二次 kept 判断 stale？——第十三轮正是如此，这是本轮要消除的结构风险；B 方案让两者用同一份 latest_view。
+6. 维护者修改 apply_time_decay 是否易破坏隐式纯函数假设？——会；B 方案即使不是纯函数也只会被调一次，仍有风险的是修改入参，故纯函数约束仍写入不变量。
+
+4.2 方案取舍
+- A（保持结构 + 声明纯函数）：可行但留下「两处独立计算结果必须相等」的隐性耦合，不采用。
+- B（第二把锁只算一次 latest_view，同时用于 stale 比较、merge_actions 与最终持久化）：采用，最简单、消除重复计算与维护风险。
+- C：无更简单方案。
+
+4.3 B 方案流程（第二把锁内）
+1. 读 latest_raw_e、latest_raw_t、seq_raw（各自 3 态判断）。
+2. 严格 schema 校验（任一 CORRUPT → 整体暂停，不写，立即返回）。
+3. 用冻结 now 计算一次：latest_active_view, latest_tomb_view, decay_cleared = build_view(raw_e, raw_t, now)。
+4. stale, why = snapshot_is_stale(snap, latest_active_view, latest_tomb_view)。
+5. stale 命中：丢弃模型动作，仍按既定规则持久化「本轮衰减结果 + 墓碑过期清理」。
+6. stale 未命中：在**同一份 latest_active_view** 上执行 merge_actions；merge_actions 返回的 kept 直接进入最终持久化。
+7. 最终 persist 只接收 merge_actions 的返回 kept（或 stale 时的 latest_active_view），不再重新计算衰减视图。
+约束：同一份 latest_view 是 stale 比较与动作执行的共同基座（写入不变量）。
+
+==============================================================
+五、模型输入依赖 vs 动作执行依赖：字段依赖表（问题四）
+==============================================================
+| 字段 | 模型可见 | apply_time_decay 读取 | merge_actions 读取 | persist_emotions_tx 读取 | 纳入 stale 投影 | 理由 |
+|------|---------|----------------------|-------------------|------------------------|---------------|------|
+| id | 是 | 否 | 是（目标匹配） | 是（分配/写） | 是 | 动作身份 |
+| rev | 是 | 否 | 是（rev 校验/递增） | 是（写） | 是 | 语义版本 |
+| kind | 是 | 否 | 是（ref 校验/新条目属性） | 是（写） | 是 | 模型判断+结果 |
+| valence | 是 | 否 | 是（新条目/更新） | 是（写） | 是 | 模型判断 |
+| intensity | 是 | 是（衰减基座） | 是（raise/soften/clear 判定） | 是（写） | 是 | 模型判断+动作基座 |
+| confidence | 是 | 否 | 是（更新/新条目） | 是（写） | 是 | 模型判断 |
+| cause | 是 | 否 | 是（更新/新条目） | 是（写） | 是 | 模型判断 |
+| evidence | 是 | 否 | 是（更新/新条目） | 是（写） | 是 | 模型判断 |
+| recent_msgs | 是 | 否 | 是（add_existing 重复检查、追加淘汰） | 是（写） | 是 | 模型判断+去重 |
+| status | 是 | 否 | 是（clear/soften 状态变化） | 是（写） | 是 | 模型判断 |
+| raised | 是 | 否 | 是（raise 标记） | 是（写） | 是 | 模型判断 |
+| raise_count | 是 | 否 | 是（raise_count+1） | 是（写） | 是 | 模型判断 |
+| last_ts | 否 | 是（计算衰减时长） | 是（动作后写为 now；不参与语义判断） | 是（写） | 否 | 衰减效果已由 intensity 投影体现；动作本身不因 last_ts 改变取舍 |
+| last_decay_ts | 否 | 是（衰减起点） | 否 | 是（写） | 否 | 同上；同一 now 下衰减视图已比较 |
+| decay_source | 否 | 是（衰减系数选择） | 否 | 是（写） | 否 | 同上；其效果体现在衰减视图 intensity |
+| since_ts | 否 | 否 | 否 | 是（写/保留） | 否 | 仅记录创建时间，不影响任何动作语义 |
+| source | 否 | 否 | 否 | 是（写/保留） | 否 | 仅元数据 |
+
+审查结论：
+1. merge_actions 读取：id、rev、kind、valence、intensity、confidence、cause、evidence、recent_msgs、status、raised、raise_count、last_ts（仅写为 now，非判断依据）；不读取 source、since_ts、last_decay_ts、decay_source 作为判断。
+2. apply_time_decay 读取：intensity、last_ts、last_decay_ts、decay_source、now；其输出强度已进入投影。
+3. merge_tombstones 读取：tombstone 的 id、message_keys、cleared_ts、kind、cause_sig（生成/合并/过期）；全部在墓碑投影中。
+4. persist_emotions_tx 读取：seq 状态、kept/tomb/pending/cleared_records 与 st_s；不依据投影外字段做分支决定。
+5. 动作执行不因 last_ts/since_ts/source/decay_source 改变取舍；last_ts 只在动作成功后更新为 now。
+6. 非模型字段变化是否可能让同一模型动作产生不同结果？——唯一可能是通过衰减影响 intensity，而衰减后的 intensity 已在投影里比较；在冻结 now 下，仅 last_ts/last_decay_ts/decay_source 变化而衰减视图 intensity 相同 → 动作结果相同 → 不 stale 是正确的。
+7. 是否有明确证据他们只是元数据？——【此前设计】中 last_ts/since_ts/source/decay_source 未被任何动作分支引用；【本轮新增设计】明确它们仅参与衰减计算或记录，且衰减输出已比较。属设计约束，编码阶段需确保 merge_actions 不读取它们做判断。
+
+最终最小且充分的投影集合：active = {id, rev, kind, valence, intensity, confidence, cause, evidence, recent_msgs, status, raised, raise_count}；tomb = {id, kind, message_keys, cause_sig, cleared_ts}（不变）。不为了覆盖元数据而无条件扩大 stale。
+
+==============================================================
+六、规范化投影最终规则（结合二、三、五节）
+==============================================================
+- 前置：所有列表先通过 schema 校验（含唯一性、类型、范围），才能进入规范化。
+- 排序：active 按 id 字符串升序；tomb 按 id 字符串升序（id 已校验为规范十进制字符串，无大小写/前导零歧义；不同长度按字符串比较稳定；id 类型固定 str，不会把 123 与 "123" 混在一起）。
+- recent_msgs / message_keys：按字符串升序排序（成员语义；已校验无重复）；evidence 按字符串升序排序。
+- 数值：int 保持 int、float 保持原 double，**不 round**；json.dumps 输出对同一值确定可复现。
+- 对象：json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))，键顺序固定，不依赖 dict 插入顺序。
+- 比较：两串直接相等比较（无哈希、无碰撞概念）；任何字段不同 → stale。
+- 模型输入就是同一份已校验视图序列化后的值（含原始精度），模型所见与投影比较完全同值。
+
+==============================================================
+七、stale 与单条动作校验的职责边界（问题七）
+==============================================================
+职责划分：
+- stale 层（第二把锁、动作前）：判断「模型所见的整份输入视图（active_view + tomb_view，冻结 now）是否已经与 latest 同口径视图不再一致」。一致才允许执行任何模型动作；不一致整批作废。它不判断单条动作合法性。
+- merge_actions 层：在已确认视图一致的基座上，逐条把模型动作翻译成对 latest_active_view 的确定性修改：目标存在性、rev 校验、recent_msgs 去重、墓碑引用命中/未命中、容量、seq 决定是否允许 NEW。
+
+分层检查项与每类动作拒绝条件：
+| 动作 | stale 层 | merge_actions 拒绝条件 |
+|------|---------|----------------------|
+| clear | 视图变化→整批丢弃 | 目标不存在(target_missing)；rev≠快照 rev(rev_mismatch) |
+| soften | 同上 | 目标不存在；rev 不符；软化为下限？仍允许（若强度已到底则按既定规则处理） |
+| raise/add_existing | 同上 | 目标不存在；rev 不符；msg_key 已在 recent_msgs（duplicate_msg） |
+| ref_tombstone | 同上 | 引用不在 latest_tomb_view（已过期/不存在）→ 降级 add_new；在但 msg_key 未命中 message_keys → 降级 add_new；命中 → 跳过（tombstone_duplicate） |
+| add_new | 同上 | allow_new=false（new_blocked_seq）；len(kept)+len(pending_new)≥ACTIVE_MAX（active_max）；否则生成 pending_new |
+
+补充逐项回答 1–10：
+1. active_projection 相同但目标在动作执行前被过滤/衰减归零：投影相同意味着 active_view 相同；若目标不在 kept（例如上一轮已归零、根本不在视图）→ 模型不该引用该 id（引用也不在 snap.rev_map）→ target_missing 丢弃该条，不影响其他条。
+2. 模型引用目标 ID 不存在 → target_missing，丢弃该条。
+3. 目标存在但 rev 不一致 → 理论上 stale 已拦；仍保留 rev_mismatch 检查作第二道防线（防御 stale 实现缺陷），丢弃该条。
+4. 引用 tombstone 但当前 now 下已过期 → 不在 latest_tomb_view → 降级 add_new（不复用旧 id）。
+5. 引用 tombstone ID 在但 msg_key 不匹配 → 降级 add_new。
+6. 一个动作被拒绝是否影响同批其他动作？——不影响：各动作独立判定；拒绝只记 dropped，不修改状态。（clear 等已执行修改不因后续动作被拒而回滚，但整批在同一事务提交；若事务异常则整批回滚。）
+7. 顺序：clear > soften > raise/add_existing > add_new，固定，不依赖模型数组顺序。
+8. 同 ID 多冲突动作：同一目标按优先级取最高一条，其余丢弃（冲突归并）；同目标完全相同的重复动作只留一条。
+9. 同批重复 add_new：按模型原始动作逐条视为各自独立候选（同消息允许多个合理事件）；仅同一 add_new 完全重复（同 kind/cause/msg_key 的重复）按既定规则只留一条？——说明：第十一/十二轮设计为「同一条消息允许两个不同的合理情绪事件」，同批多个 add_new 各自成条；完全逐字相同的重复 add_new 视为模型重复输出，按 key=(kind,cause,msg_key,valance,confidence) 去重只留一条（这是本轮补充的确定性规则，仅在同一批内，不跨批）。
+10. 同消息多个合理事件：保持第十一、十二轮规则，各自 pending_new，不被全局 msg_key 拦截；跨轮区分限制保留。
+
+守恒：单条动作校验不得绕过 seq：allow_new 仅在 S1 时 true；stale 命中与否都不改变 allow_new 计算；墓碑 id 永不作为新 active id（新 id 只来自 emotion_seq 分配，pending_new 在事务内取号，正式 emotions 永不出现 "__PENDING__"）。
+
+==============================================================
+八、异常隔离与日志（问题六）
+==============================================================
+- update_emotions 最外层 try/except Exception：任何异常只记日志并返回，不向上抛出 → 主聊天绝不被阻断。
+- 第一把锁：acquire(timeout) 失败 → log code lock_timeout_1，返回；acquire 成功后，读快照/解析/校验/建视图/算投影全部包在 try 内，except → 记 log code（db_read_failed / corrupt_json / corrupt_schema / snapshot_build_failed）并 return；finally 必然 release。
+- 第二把锁：同理 lock_timeout_2；读取失败 db_read_failed；结构损坏 corrupt_schema/corrupt_json → 不写任何 key，release 返回；persist 异常 → 事务回滚（with db() 内异常自动 rollback）→ persist_failed；finally 必然 release。
+- 模型调用：锁外，try 包住；失败或返回非 list → model_failed，model_ok=False ；随后仍执行第二把锁的「仅衰减 + 墓碑过期清理」（按既定规则），不写 pending_new。
+- 数据损坏时不写任何情绪 key、不用空列表覆盖、不执行模型动作（第一把锁发现即返回，第二把锁发现也不写）。
+- 锁释放：所有锁都用 try/finally 包住，无提前 return 绕过 finally；return 全部位于 try 块内部，finally 仍执行。
+- 日志码：corrupt_json、corrupt_schema、db_read_failed、snapshot_build_failed、lock_timeout_1、lock_timeout_2、model_failed、snapshot_stale（附 source=active/tomb）、persist_failed。
+- 日志脱敏：只记错误码、阶段、id、长度/计数，不写用户对话原文、不写完整 cause/evidence 文本（避免敏感内容落日志）。
+
+==============================================================
+九、完整伪代码（本轮重新输出的全部）
+==============================================================
+
+9.0 严格 JSON 解析与校验
+
+  def _reject_const(x): raise ValueError("non-finite number")
+
+  def _no_dup(pairs):
+      d = {}
+      for k, v in pairs:
+          if k in d: raise ValueError("duplicate key")
+          d[k] = v
+      return d
+
+  def _is_int(x): return isinstance(x, int) and not isinstance(x, bool)
+  def _is_num(x):
+      return (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
+
+  def _valid_id(x): return isinstance(x, str) and re.fullmatch(r"[1-9][0-9]*", x) is not None
+  def _valid_strlist(x, maxn=3, allow_any_len=False):
+      if not isinstance(x, list): return False
+      if len(x) > maxn: return False
+      if any((not isinstance(i, str)) or i == "" for i in x): return False
+      return len(set(x)) == len(x)
+
+  def validate_emotion(e):
+      if not isinstance(e, dict): return False
+      r = e
+      if not _valid_id(r.get("id")): return False
+      if not (_is_int(r.get("rev")) and r["rev"] >= 1): return False
+      if not (isinstance(r.get("kind"), str) and 1 <= len(r["kind"]) <= 32): return False
+      if not (_is_num(r.get("valence")) and -1 <= r["valence"] <= 1): return False
+      if not (_is_int(r.get("intensity")) and r["intensity"] in (1, 2, 3)): return False
+      if not (_is_num(r.get("confidence")) and 0 <= r["confidence"] <= 1): return False
+      if not (isinstance(r.get("cause"), str) and len(r["cause"]) <= 200): return False
+      if not _valid_strlist(r.get("evidence"), 3): return False
+      if not _valid_strlist(r.get("recent_msgs"), 3): return False
+      if r.get("status") not in ("active", "softening"): return False
+      if not isinstance(r.get("raised"), bool): return False
+      if not (_is_int(r.get("raise_count")) and r["raise_count"] >= 0): return False
+      if not (isinstance(r.get("source"), str) and len(r["source"]) <= 64): return False
+      if not (_is_int(r.get("since_ts")) and r["since_ts"] >= 0): return False
+      if not (_is_int(r.get("last_ts")) and r["last_ts"] >= 0): return False
+      if not (_is_int(r.get("last_decay_ts")) and 0 <= r["last_decay_ts"] <= r["last_ts"]): return False
+      if not (isinstance(r.get("decay_source"), str) and len(r["decay_source"]) <= 64): return False
+      return True
+
+  def validate_tombstone(t):
+      if not isinstance(t, dict): return False
+      if not _valid_id(t.get("id")): return False
+      if not (isinstance(t.get("kind"), str) and 1 <= len(t["kind"]) <= 32): return False
+      if not _valid_strlist(t.get("message_keys"), 3): return False
+      if not (isinstance(t.get("cause_sig"), str) and len(t["cause_sig"]) <= 200): return False
+      if not (_is_int(t.get("cleared_ts")) and t["cleared_ts"] >= 0): return False
+      return True
+
+  def parse_and_validate_state(raw_text, kind):   # kind: "emotions"|"tombstones"
+      if raw_text is None: return [], "MISSING"
+      try:
+          obj = json.loads(raw_text, parse_constant=_reject_const, object_pairs_hook=_no_dup)
+      except Exception:
+          return None, "CORRUPT_JSON"
+      if not isinstance(obj, list): return None, "CORRUPT_SCHEMA"
+      v = validate_emotion if kind == "emotions" else validate_tombstone
+      for it in obj:
+          if not v(it): return None, "CORRUPT_SCHEMA"
+      ids = [it["id"] for it in obj]
+      if len(set(ids)) != len(ids): return None, "CORRUPT_SCHEMA"   # 重复 ID
+      return obj, "VALID"
+
+  def validate_pair(emotions, tombstones):
+      a = {e["id"] for e in emotions}; t = {x["id"] for x in tombstones}
+      if a & t: return False        # active 与 tombstone ID 冲突 → 数据损坏
+      return True
+
+  def parse_seq_state(raw_text):
+      if raw_text is None: return "S2", None         # 缺失 → 禁 NEW
+      try:
+          v = raw_text.strip()
+          if not re.fullmatch(r"0|[1-9][0-9]*", v): return "S3", None
+          return "S1", int(v)
+      except Exception:
+          return "S3", None
+
+9.1 read_snapshot(now)（调用方已持 EMOTION_LOCK；一致性来自锁，不来自同一连接）
+
+  def read_snapshot(now):
+      with db() as c:
+          re_ = c.execute("SELECT v FROM state WHERE k='emotions'").fetchone()
+          rt_ = c.execute("SELECT v FROM state WHERE k='emotion_tombstones'").fetchone()
+      emo, se = parse_and_validate_state(re_["v"] if re_ else None, "emotions")
+      tom, st = parse_and_validate_state(rt_["v"] if rt_ else None, "tombstones")
+      if se.startswith("CORRUPT"): return Snapshot(status="CORRUPT"), se
+      if st.startswith("CORRUPT"): return Snapshot(status="CORRUPT"), st
+      if not validate_pair(emo, tom): return Snapshot(status="CORRUPT"), "CORRUPT_SCHEMA"
+      active_view, tomb_view, _ = build_view(emo, tom, now)
+      snap = Snapshot(status="OK", now=now,
+          active_view=active_view, tomb_view=tomb_view,
+          rev_map={e["id"]: e["rev"] for e in active_view},
+          fp_active=canonical_active(active_view),
+          fp_tomb=canonical_tomb(tomb_view))
+      return snap, None
+
+9.2 build_view（纯函数：不修改入参、不读全局、不取当前时间、无随机）
+
+  def build_view(raw_emotions, raw_tombstones, now):
+      kept, decay_cleared = apply_time_decay(deepcopy(raw_emotions), now)
+      tomb_view = [t for t in raw_tombstones if (now - t["cleared_ts"]) < TOMBSTONE_WIN]
+      return kept, tomb_view, decay_cleared
+  # apply_time_decay 约束：输入输出均为已校验的合法条目；intensity 只做整数档位下降；返回新列表新字典
+
+9.3 canonical_active / canonical_tomb（先校验后规范；无损；无哈希）
+
+  def canonical_active(entries):
+      rows = []
+      for e in sorted(entries, key=lambda x: x["id"]):
+          rows.append(json.dumps({
+              "id": e["id"], "rev": e["rev"], "kind": e["kind"],
+              "valence": e["valence"], "intensity": e["intensity"],
+              "confidence": e["confidence"], "cause": e["cause"],
+              "evidence": sorted(e["evidence"]),
+              "recent_msgs": sorted(e["recent_msgs"]),
+              "status": e["status"], "raised": e["raised"],
+              "raise_count": e["raise_count"],
+          }, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+      return "\n".join(rows)
+
+  def canonical_tomb(items):
+      rows = []
+      for t in sorted(items, key=lambda x: x["id"]):
+          rows.append(json.dumps({
+              "id": t["id"], "kind": t["kind"],
+              "message_keys": sorted(t["message_keys"]),
+              "cause_sig": t["cause_sig"], "cleared_ts": t["cleared_ts"],
+          }, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+      return "\n".join(rows)
+
+9.4 snapshot_is_stale(snapshot, latest_view)（比较已算好的第二把锁视图，不再重复衰减）
+
+  def snapshot_is_stale(snap, latest_active_view, latest_tomb_view):
+      if canonical_active(latest_active_view) != snap.fp_active: return True, "active"
+      if canonical_tomb(latest_tomb_view) != snap.fp_tomb: return True, "tomb"
+      return False, None
+
+9.5 update_emotions()
+
+  def update_emotions(her_line, my_line, dialog_recent, msg_key):
+      try:
+          _update_emotions_inner(her_line, my_line, dialog_recent, msg_key)
+      except Exception as ex:
+          log("emotion_update_failed code=%s" % type(ex).__name__)   # 不抛、不阻断主聊天
+
+  def _update_emotions_inner(her_line, my_line, dialog_recent, msg_key):
+      now = int(time.time())                     # A：整轮只冻结一次 now
+
+      # ---------- 第一把锁：读 + 校验 + 建视图 ----------
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion code=lock_timeout_1"); return
+      try:
+          try:
+              snap, err = read_snapshot(now)
+          except Exception:
+              log("emotion code=db_read_failed stage=snap"); return
+          if snap.status != "OK":
+              log("emotion code=%s stage=snap" % err); return    # 损坏：整轮暂停，不写任何 key
+      finally:
+          EMOTION_LOCK.release()
+
+      # ---------- 锁外：模型 ----------
+      acts = []; model_ok = False
+      try:
+          acts = model_decide_emotions(snap.active_view, snap.tomb_view,
+                                       her_line, my_line, dialog_recent)
+          model_ok = isinstance(acts, list)
+      except Exception:
+          log("emotion code=model_failed"); acts = []; model_ok = False
+
+      # ---------- 第二把锁：读一次 latest → 校验 → 算一次视图 → stale → 动作 → 提交 ----------
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion code=lock_timeout_2"); return
+      try:
+          try:
+              st_e, e0 = load_emotions_raw()
+              st_t, t0 = load_tombstones_raw()
+              st_s_raw, seq_raw = load_seq_raw()
+          except Exception:
+              log("emotion code=db_read_failed stage=save"); return
+          emo, se = parse_and_validate_state(st_e, "emotions")
+          tom, stt = parse_and_validate_state(st_t, "tombstones")
+          if se != "VALID" or stt != "VALID":
+              log("emotion code=%s stage=save" % ("corrupt_json" if "JSON" in (se + stt) else "corrupt_schema")); return
+          if not validate_pair(emo, tom):
+              log("emotion code=corrupt_schema stage=save"); return
+          seq_state, base_seq = parse_seq_state(seq_raw)            # S1/S2/S3
+
+          latest_active, latest_tomb, decay_cleared = build_view(emo, tom, now)  # C/D：只算一次
+
+          stale, why = snapshot_is_stale(snap, latest_active, latest_tomb)
+          allow_new = (seq_state == "S1")
+
+          pending_new = []; acted_records = []; dropped = []; final_active = latest_active
+          if model_ok and stale:
+              dropped.append({"reason": "snapshot_stale", "source": why})
+              log("emotion code=snapshot_stale source=%s" % why)
+          elif model_ok:
+              final_active, pending_new, acted_records, dropped = merge_actions(
+                  latest_active, snap.rev_map, latest_tomb, acts, msg_key, now, allow_new)
+
+          cleared_records = union_records(decay_cleared, acted_records)
+          final_tomb = merge_tombstones(tom, cleared_records, now)
+          try:
+              persist_emotions_tx(final_active, final_tomb, pending_new,
+                                  cleared_records, seq_state, base_seq)
+          except Exception:
+              log("emotion code=persist_failed"); return   # with db() 已回滚
+      finally:
+          EMOTION_LOCK.release()
+
+9.6 merge_actions()
+
+  def merge_actions(kept, snap_rev, tomb_view, acts, msg_key, now, allow_new):
+      # 1) 归一：只接受 dict 且 op 合法；否则 dropped(bad_action)
+      groups = {}; add_news = []; dropped = []; acted_records = []; pending_new = []
+      PRIORITY = {"clear": 4, "soften": 3, "raise": 2, "add_existing": 2, "ref_tombstone": 1, "add_new": 1}
+      for a in acts:
+          if not isinstance(a, dict): dropped.append({"reason": "bad_action"}); continue
+          op = a.get("op")
+          if op == "add_new" or op == "ref_tombstone":
+              add_news.append(a); continue
+          if op not in ("clear", "soften", "raise", "add_existing"):
+              dropped.append({"reason": "unknown_op"}); continue
+          tid = a.get("target_id")
+          if not isinstance(tid, str): dropped.append({"reason": "bad_action"}); continue
+          cur = groups.get(tid)
+          if cur is None or PRIORITY[op] > PRIORITY[cur["op"]]:
+              groups[tid] = a
+          elif PRIORITY[op] == PRIORITY[cur["op"]] and op == cur["op"]:
+              pass  # 同目标同动作重复 → 只留一条
+      # 2) 固定顺序：clear → soften → raise/add_existing → add_new
+      for op_order in ("clear", "soften", "raise", "add_existing"):
+          for tid, a in sorted(groups.items()):
+              if a["op"] != op_order: continue
+              tgt = next((e for e in kept if e["id"] == tid), None)
+              if tgt is None: dropped.append({"reason": "target_missing", "id": tid}); continue
+              if snap_rev.get(tid) != tgt["rev"]: dropped.append({"reason": "rev_mismatch", "id": tid}); continue
+              if op_order == "clear":
+                  acted_records.append(deepcopy(tgt)); kept.remove(tgt)
+              elif op_order == "soften":
+                  tgt["intensity"] = max(1, tgt["intensity"] - 1)  # 归零由 clear 路径处理
+                  tgt["status"] = "softening"; tgt["rev"] += 1; tgt["last_ts"] = now
+              elif op_order == "raise":
+                  tgt["intensity"] = min(3, tgt["intensity"] + 1); tgt["raised"] = True
+                  tgt["raise_count"] += 1; tgt["rev"] += 1; tgt["last_ts"] = now
+              elif op_order == "add_existing":
+                  if msg_key in tgt["recent_msgs"]: dropped.append({"reason": "duplicate_msg", "id": tid}); continue
+                  tgt["recent_msgs"] = (tgt["recent_msgs"] + [msg_key])[-3:]
+                  tgt["intensity"] = min(3, tgt["intensity"] + 1); tgt["raise_count"] += 1
+                  tgt["rev"] += 1; tgt["last_ts"] = now
+      # 3) add_new / ref_tombstone
+      seen_new = set(); new_candidates = []
+      for a in add_news:
+          op = a["op"]; tid = a.get("target_id")
+          if op == "ref_tombstone":
+              t = next((x for x in tomb_view if x["id"] == tid), None)
+              if t is not None:
+                  if msg_key in t["message_keys"]:
+                      dropped.append({"reason": "tombstone_duplicate", "id": tid}); continue
+                  dropped.append({"reason": "tomb_ref_not_hit", "id": tid})   # 降级为新候选
+              else:
+                  dropped.append({"reason": "tomb_expired"});                  # 降级
+          # add_new 候选
+          if not allow_new: dropped.append({"reason": "new_blocked_seq"}); continue
+          if any(msg_key in t["message_keys"] for t in tomb_view):
+              dropped.append({"reason": "ambiguous_msgkey_hit"})               # 诊断，不拦截
+          key = (a.get("kind"), a.get("cause"), msg_key, a.get("valence"), a.get("confidence"))
+          if key in seen_new: dropped.append({"reason": "duplicate_new_in_batch"}); continue
+          seen_new.add(key); new_candidates.append(a)
+      for a in new_candidates:
+          if len(kept) + len(pending_new) >= ACTIVE_MAX:
+              dropped.append({"reason": "active_max"}); continue
+          pending_new.append(make_pending(a, msg_key, now))
+      return kept, pending_new, acted_records, dropped
+  # 说明：pending_new 在事务提交时才由 persist_emotions_tx 从 emotion_seq 分配正式 id；正式 emotions 永不出现 "__PENDING__"。
+
+9.7 merge_tombstones()
+
+  def merge_tombstones(t0, cleared_records, now):
+      out = [t for t in t0 if (now - t["cleared_ts"]) < TOMBSTONE_WIN]      # 过期清理
+      ids = {t["id"] for t in out}
+      for r in cleared_records:
+          if r["id"] in ids: continue                                       # 不覆盖已有墓碑；ID 不复用
+          mk = list(dict.fromkeys(r.get("recent_msgs") or []))[-3:]          # 去重保序，最多 3 条
+          out.append({"id": r["id"], "kind": r["kind"], "message_keys": mk,
+                      "cause_sig": r.get("cause_sig") or "", "cleared_ts": now})
+          ids.add(r["id"])
+      return out
+
+9.8 persist_emotions_tx()
+
+  def persist_emotions_tx(kept, final_tomb, pending_new, cleared_records, seq_state, base_seq):
+      # 断言：正式 emotions 不许含 __PENDING__；被移除的活跃条目都已在 cleared_records；墓碑 id 不与活跃 id 交
+      assert all(e["id"] != "__PENDING__" for e in kept)
+      a_ids = {e["id"] for e in kept}; t_ids = {t["id"] for t in final_tomb}
+      assert not (a_ids & t_ids)
+      # 新条目 ID 仅在此事务内从 seq 分配（S1）
+      final_active = list(kept)
+      next_seq = base_seq
+      seq_changed = False
+      if pending_new:
+          assert seq_state == "S1" and base_seq is not None
+          for p in pending_new:
+              next_seq += 1
+              e = dict(p); e["id"] = str(next_seq); final_active.append(e)
+              seq_changed = True
+      with db() as c:
+          c.execute("INSERT INTO state(k,v) VALUES('emotions',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (json.dumps(final_active, ensure_ascii=False),))
+          c.execute("INSERT INTO state(k,v) VALUES('emotion_tombstones',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (json.dumps(final_tomb, ensure_ascii=False),))
+          if seq_changed:
+              c.execute("INSERT INTO state(k,v) VALUES('emotion_seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        (str(next_seq),))
+      # with db() 块内任何异常 → rollback；三个 key 同事务同成同败
+
+9.9 锁与 return 路径汇总
+- 第一把锁：acquire 失败 → return（未持锁，无需释放）；acquire 成功后 try/finally 必释放；try 内所有 return 都先经 finally。
+- 第二把锁：同上；persist 在 try/finally 的 try 内，异常被内层 except 捕获记录后 return，finally 释放锁。
+- 模型调用在锁外，无锁持有；异常不会影响锁状态。
+- 外层 update_emotions 捕获一切，不向上抛。
+
+==============================================================
+十、不变量清单（第八至十三轮 27 条全部保留 + 本轮新增）
+==============================================================
+保留第八至十三轮 27 条不变量（ID 永不复用、seq 唯一水位、seq 缺失/损坏禁 NEW、不扫描猜水位、更新与 NEW 路径分离、墓碑 ID 不复活、不用相似度冒充身份、同消息多事件、不全局 msg_key 拦截、顺序无关、ACTIVE_MAX 确定、同事务、坏 JSON 不覆盖、损坏整体暂停、失败不阻断主聊天、模型锁外、运行时写入者守 EMOTION_LOCK、不宣称多进程、不写 facts/长期人格、不新增持久化、模型输入=冻结 now 衰减视图、stale 用规范化投影非只比 rev/ID、墓碑全可见字段变化可检出、纯衰减/自然过期/换序不误报、read_snapshot 只承诺本进程 EMOTION_LOCK 范围、进程外写入属已知限制、不把设计说成已实现）。
+
+本轮新增（28–38）：
+28. 模型输入与投影比较使用同一份已校验视图的同一原始数值；不进行任何有损舍入（round 删除）。
+29. 所有规范化之前必须先完成严格 schema 校验；JSON 语法正确但结构错误 = CORRUPT，绝不当空列表。
+30. 禁止用 str()/bool()/int() 等宽松转换把损坏数据伪装合法；类型不符即 CORRUPT。
+31. active 内 ID 唯一、tombstone 内 ID 唯一、active 与 tombstone ID 不得相交；任一失败即整轮暂停。
+32. 第二把锁只计算一次 latest 衰减视图；stale 比较、merge_actions、最终持久化共用同一份视图，不得再算第二次。
+33. apply_time_decay 必须为纯函数（不改入参、不读全局/当前时间、无随机）。
+34. 情绪三 key 的结构损坏（全部 CORRUPT 类）保留原始文本、不写任何 key、整轮暂停；emotion_seq 损坏仅禁 NEW。
+35. 锁释放走 try/finally，所有 return/异常路径均保证释放；update_emotions 外层捕获一切异常，不阻断主聊天。
+36. 日志使用规定错误码、不含用户对话与完整敏感文本。
+37. 同批 add_new 仅按内容 key 去重完全相同项；不同合理事件仍各自成条。
+38. 本轮任何容差/舍入需求都必须「模型输入与投影同值」，不得单侧舍入。
+
+==============================================================
+十一、测试方案与验收标准（只写方案，不执行；每项列初始/步骤/预期/不变量/验收）
+==============================================================
+说明：所有测试均在编码阶段用桩/单元测试实施，本轮不执行。
+
+T1 数值投影精度
+- 初始：合法 emotions，confidence=0.731，intensity=2。
+- 步骤：快照后另一线程把 confidence 改为 0.734（0.731 与 0.734 舍入同值）；调用第二把锁 stale 检查。
+- 预期：投影串不同 → stale=True，整批模型动作作废。
+- 不变量：28；验收：必须 stale，证明无舍入吞变化。
+T2 intensity 模型输入与投影一致
+- 步骤：构造 active_view，比较喂给模型的序列化值与 canonical_active 输入值；断言相等。
+- 预期：完全一致；验收：一致且未做 round。
+T3 衰减前后模型输入与动作基座一致
+- 初始：last_ts 使 now 下衰减 3→2；快照后无并发语义变化。
+- 预期：模型入参 intensity=2；第二把锁 latest_active 基座=2，stale=False，动作按 2 计算。
+T4 另一线程先落库纯衰减
+- 步骤：线程 A 快照后，线程 B 完成纯衰减落库（last_decay_ts/last_ts 更新，intensity 结果相同）；A 进第二把锁。
+- 预期：投影一致 → 不 stale；动作正常执行在衰减基座。
+T5 浮点尾差不误报
+- 步骤：同一 now 下两次独立 build_view 计算（若未来有连续字段衰减）→ 投影串相同；本轮整数档位直接断言无差。
+- 预期：不 stale；验收：无因浮点噪声导致的 stale。
+T6 非法数值拒绝
+- 初始：raw 含 NaN / Infinity / intensity=4 / confidence=1.2 / intensity="2"。
+- 预期：parse/schema 拒绝 → CORRUPT → 不写任何 key、不调模型、日志 corrupt_json/corrupt_schema。
+T7 Schema 正向
+- 初始：合法 JSON + 合法 schema 的 emotions/tombstones/seq。
+- 预期：VALID，流程继续；验收：无错误码。
+T8 根节点类型错误
+- 初始：emotions = {"a":1}（合法 JSON 非 list）。
+- 预期：CORRUPT_SCHEMA，整轮暂停不覆盖原文。
+T9 字段缺失
+- 初始：某 emotion 缺 rev / 缺 confidence。
+- 预期：CORRUPT_SCHEMA 整轮暂停（不补默认值）。
+T10 类型宽松转换阻断
+- caught: raised="false"、raise_count="2"、raise_count=2.8、recent_msgs="abc"、message_keys 含整数 123。
+- 预期：全部 CORRUPT_SCHEMA，不得 bool()/int()/str() 转后通过。
+T11 重复 ID / 交集
+- 初始：active 两条同 id；tomb 两条同 id；active 与 tomb 有同 id。
+- 预期：均 CORRUPT_SCHEMA，整轮暂停，不自动去重。
+T12 列表元素重复
+- 初始：recent_msgs 或 message_keys 内部重复元素。
+- 预期：CORRUPT_SCHEMA（不自动去重）。
+T13 seq 损坏
+- 初始：emotion_seq 为 "abc" / "" / 缺失。
+- 预期：S2/S3 → 禁 NEW（add_new 被 new_blocked_seq 丢弃），已有更新仍可保存，不写 seq，不扫描猜水位。
+T14 第二把锁只算一次衰减
+- 步骤：mock apply_time_decay 计数。
+- 预期：第二轮锁内调用次数严格 == 1；stale 与 merge_actions 使用同一返回对象。
+T15 真实语义变化触发 stale
+- 初始：快照后另一线程 raise 某条 / 新增墓碑 / 改 message_keys。
+- 预期：stale=True（source 对应 active/tomb），整批作废；衰减与过期清理仍提交。
+T16 衰减归零与墓碑过期边界
+- 初始：now - cleared_ts == TOMBSTONE_WIN → 视过期；intensity 衰减至 0 → 归入 decay_cleared。
+- 预期：两侧同 now 处理一致，不误报 stale。
+T17 模型可见字段变化触发 stale
+- 初始：快照后仅改 status/raised/valence/evidence 之一（不 bump rev 的桩）。
+- 预期：投影变化 → stale。
+T18 元数据变化不误报
+- 初始：仅改 source / since_ts / last_ts / last_decay_ts（保持同 now 衰减视图相等）/ decay_source。
+- 预期：投影相同 → 不 stale。
+T19 字典插入顺序与列表换序
+- 初始：同一数据字典键顺序打乱；active/tomb/recent_msgs/message_keys/evidence 列表换序。
+- 预期：投影串相同 → 不 stale。
+T20 message_key 成员增删
+- 初始：墓碑 message_keys 加/删一项。
+- 预期：stale=True。
+T21 类型不得被 str 合并
+- 初始：raw 中 id 为整数 123 或 message_keys 含 123 与 "123" 混用。
+- 预期：CORRUPT_SCHEMA（不允许转成同值）。
+T22 异常隔离（8 类）
+- 场景：第一把锁 db 读取抛错 / schema 失败 / 投影序列化抛错 / 模型抛错 / 第二把锁读取失败 / 第二把锁 schema 失败 / persist 抛错 / 锁获取超时。
+- 预期：每类都记录对应 code；锁必释放（断言 EMOTION_LOCK.locked()==False）；不覆盖原始数据（或事务回滚）；update_emotions 不抛异常；主聊天函数继续返回。
+T23 动作执行回归
+- stale 整批作废；stale 未命中目标不存在 target_missing；rev 不符 rev_mismatch；tombstone 引用命中 tombstone_duplicate，未命中/过期降级 add_new；同 ID 冲突动作按 clear>soften>raise/add_existing 取一；重复相同 add_new 同批去重 duplicate_new_in_batch；同消息两个不同合理 NEW 均生成；ACTIVE_MAX、seq 缺失/损坏、事务回滚、ID 永不复用（旧墓碑 id 不再出现在新 active id）。
+T24 同事务原子性
+- 步骤：persist 写 emotions 成功后写 tombstones 前注入异常。
+- 预期：三个 key 全部回滚，无部分提交。
+
+验收总则：以上全部通过；日志包含规定错误码且不含用户对话原文；投影比较与模型输入同值；任何失败路径均不阻断主回复。
+
+==============================================================
+十二、仍然存在的限制与风险
+==============================================================
+1. 【此前设计限制·沿用】进程外/人工直接改库不受 EMOTION_LOCK，默认 sqlite3 两条 SELECT 非同一读事务，可撕裂读；只能停服维护规避，不加多进程锁。
+2. 【沿用】同一消息「重复 NEW vs 另一合理新事件」不可区分；墓碑引用不可靠时退化为按新事件处理。
+3. 【本轮新增明确】emotion schema 的具体字段类型/范围（如 evidence 为 list[str]、valence [-1,1]、confidence [0,1]、id 为规范十进制字符串）为用户尚未确认的设计假设；若编码阶段发现前轮提示词/模型输出字段与此不符，必须先回到设计确认，不得编码时私自放宽校验。
+4. 【本轮新增明确】严格的 schema 会把任何历史遗留或旧版本写入的非规范记录判为 CORRUPT 并暂停情绪更新（安全但会暂停功能）；首次部署前必须确认 state 中不存在旧情绪数据或先做受控迁移。
+5. 【本轮新增明确】严格拒绝重复键/重复元素/ID 交集，可能把某些「本来能跑」的脏数据变成整轮暂停；这是安全侧取舍。
+6. 【沿用】模型是否按投影字段判断无法验证；系统只保证输入一致。
+7. 【本轮新增明确】T19 顺序无关只对业务无关列表成立；若未来某字段顺序有业务含义（如 recent_msgs 的「最新在末尾」用于淘汰），当前按集合排序比较会忽略顺序——本轮确认 recent_msgs/message_keys 仅做成员判断与「追加后截断」长度处理，顺序不影响语义；若编码期引入依赖顺序的逻辑，必须重新设计投影（列入待核实）。
+8. 【沿用】Python sqlite3 隐式事务/连接并发特性须编码阶段压测；本稿不改源码，不能声称已核实运行时行为。
+
+==============================================================
+十三、已核实源码 / 此前设计 / 本轮新增设计（严格区分）
+==============================================================
+【已核实源码（2027-01-02 复核）】
+- server.py 无情绪系统任何实现与锁；仅有 state_get/state_set("mood")（5914/5927/6401/7160）；state 表结构（87）；state_get/set（639–645）；db() 默认参数（75–78）；现有锁/非阻塞 acquire 位置。
+【此前设计（第八至十三轮，未实现）】
+- emotions/emotion_tombstones/emotion_seq、EMOTION_LOCK、update_emotions、sweep_emotions、apply_time_decay、read_snapshot、snapshot_is_stale、build_view、canonical_active/canonical_tomb、merge_actions、merge_tombstones、persist_emotions_tx、seq_allows_new；冻结 now、模型锁外、stale 整批作废、ID 永不复用、无新增持久化、单进程边界。
+【本轮新增设计（未实现，需确认）】
+- 删除 round(x,2) 并规定「模型输入与投影同值、无损规范化」；
+- 完整 emotion/tombstone schema 与字段类型、范围、必填规则（3.3/3.4）；
+- 三态 MISSING/VALID/CORRUPT 的严格解析与校验规则（3.1/3.2/3.6/3.7）；
+- ID 规范格式与唯一性/交集规则；recent_msgs/message_keys 元素去重即 CORRUPT；
+- 第二把锁只算一次 latest_view 的流程（4.3）；
+- 完整字段依赖表（第五节）；
+- 同批完全相同 add_new 的去重键（第八节 9）；
+- 异常隔离与日志码清单（第七、九节）；
+- 不变量 28–38 与测试 T1–T24。
+【待编码阶段核实】
+- 模型提示词/输出字段命名是否与本轮 schema 一致（evidence 形态、confidence 连续值、valence 等）；
+- recent_msgs 是否确实无顺序语义；
+- sqlite3 事务/连接并发行为；
+- 历史 state 是否已有旧格式情绪数据。
+
+==============================================================
+最终声明
+==============================================================
+- 本轮仅完成设计审查。
+- 未修改代码、数据库、提示词、记忆或线上配置。
+- 未执行测试。
+- Phase 2 情绪系统仍未获授权实施。
+- 第十四轮设计完成不代表获得实施授权。

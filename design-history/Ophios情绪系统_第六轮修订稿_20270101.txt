@@ -1,0 +1,299 @@
+Ophios（玄逸）情绪系统 · 第六轮设计修订稿（纯设计，未实施）
+======================================================================
+日期：2027-01-01
+状态声明：本稿为【设计完成】，代码未修改、未测试。Phase 2 情绪系统未授权实施。
+约束：不修改任何代码、数据库、提示词、记忆或线上配置。区分【已核实源码】与【新增设计】，不虚构现有函数/字段/表。
+源码基线：/tmp/oph_live 镜像（server.py / brain.py / memory.py）。
+
+授权边界（不变）
+----------------------------------------------------------------------
+- 已批准：Phase 0（备份基线）、Phase 1（SYSTEM + 人格样例）。
+- 未授权：Phase 2 情绪、Phase 3 自我画像、Phase 4 主动联系、Phase 5 其它入口。
+- v1 首要目标：可靠、可回滚、不污染长期人格；不为凑功能加不必要机制。
+
+==============================================================
+一、四个问题的最终结论
+==============================================================
+
+问题 1：区分消息去重键与事件去重键
+----------------------------------------------------------------------
+结论：拆成两个独立键，作用范围明确分开。
+- message_key：精确消息标识 = source + her_msg_id（无 id 时用保存序号/片段）。只用于防止“同一条消息被重复处理”，不做语义归并。
+- event_key：语义事件标识。由模型在判定时给出一个事件标签（涉及的人/对象 + 行为 + 情境），取其规范化摘要作为 event_key；不是关键词相似度模糊匹配。
+- 防过度合并：
+  · event_key 必须由模型明确标注“属于同一事件”才生成；模型不能确信是同一事件时，按新事件处理（保守新建），禁止凭重叠词/相似语气归并。
+  · 模糊、一次性、提及不同对象的表述，一律视为不同事件。
+- raised 作用范围：raised 挂在“某条情绪记录（id）所代表的事件”上，即同一 event_key 只强化一次；message_key 不承载 raised，只做单消息去重；情绪记录 id 是被强化的实体。
+- 三概念不混用：message_key（哪条消息）/ event_key（哪件事）/ emotion id（哪条情绪记录）。
+
+问题 2：不同事件合并会丢证据
+----------------------------------------------------------------------
+结论：v1 采用保守方案——不做跨事件强制合并，上限满时拒绝新条目，保留已有状态。
+- 理由：v1 优先可靠与可追溯；合并两个不同事件必然丢失其中一条的起因与证据，得不偿失。
+- 规则：活跃条目数达到上限（建议 4）后，新到的低优先级事件直接拒绝，已有情绪条目原样保留，不拆分、不并入。
+- v1 不引入 evidence/event_keys 列表；将来确有需要再演进为“一条情绪下挂多事件证据”的结构。
+- 同事件重复仍按 event_key 去重强化；不同事件并存，但受上限约束。
+
+问题 3：emotions 与 tombstone 的原子性
+----------------------------------------------------------------------
+【已核实源码】
+- state 表：k PRIMARY KEY, v TEXT（server.py:87）。
+- state_get / state_set：每次调用各自 `with db() as c` 开一条连接，退出时独立提交（server.py:639–645）；源码没有现成的多 key 同事务封装。
+- sqlite 连接上下文在退出时 commit、异常时 rollback；同一条 `with db()` 内多条写共享一个事务。
+结论：
+- 现有 state_set 不具备多 key 原子性；不能假设它一次写多个 key。
+- 新增一个小事务封装 state_set_multi(mapping)：单条连接内写完 emotions、emotion_tombstones 等所有 key，一次性 commit；中途异常整体 rollback。
+- 清除情绪时，新情绪列表与墓碑列表在同一个 state_set_multi 事务内提交，要么一起成功，要么一起失败，不出现“正文清了、墓碑没写”或反向不一致。
+- 并发一致性由 EMOTION_LOCK 包住事务；单进程线程模型下足够。
+
+问题 4：是否保留持久化重试队列
+----------------------------------------------------------------------
+结论：v1 选 B——不建重试队列。
+- 并发冲突时直接丢弃旧模型动作；下一次后台更新基于最新状态和最新对话重新判定。
+- 理由：
+  · 情绪更新不是必须执行的任务；过期动作污染最新状态，比丢一次判断更危险。
+  · 时间衰减已独立、确定性落库，不依赖重试；丢弃旧模型动作不会丢衰减。
+  · 判定结果依附当时上下文，几分钟后重试大概率已不成立；版本校验/TTL 又是额外机制，v1 不值得引入。
+- 不设 emotion_retry 这个 state key。若将来要补，再按“版本校验 + 短 TTL + 冲突即弃”评估。
+
+==============================================================
+二、修订后的数据结构（state kv，不新建表）
+==============================================================
+
+沿用现有 state 表（server.py:87、639）。两个 state key：
+
+emotions —— JSON 数组，每条：
+  {
+    "id": "evt_xxx",
+    "kind": "吃醋",                  // 开心/得意/不悦/吃醋/委屈/赌气/想念/放松
+    "valence": "负",                 // 正/负/中
+    "intensity": 2,                  // 0~3 整数
+    "confidence": 0.7,               // 0~1；低于阈值（建议 0.6，待实测）不入库
+    "cause": "她提到别人陪她打游戏",
+    "evidence": {
+      "her_msg_id": "msg_8821",
+      "my_reply_id": "msg_8822",
+      "snippet": "原话片段"
+    },
+    "message_key": "web|msg_8821",   // 哪条消息（精确去重）
+    "event_key": "对象X-陪打游戏",    // 哪件事（语义去重，模型标注）
+    "raised": false,                 // 本事件是否已强化一次
+    "raise_count": 0,
+    "source": "her_message",         // her_message / event / self
+    "since_ts": 1716...,
+    "last_ts": 1716...,
+    "last_decay_ts": 1716...,
+    "cleared_ts": 0,
+    "decay_source": "time",          // time / soften / clear
+    "status": "active"              // active / softening / cleared
+  }
+
+emotion_tombstones —— JSON 数组：
+  {kind, event_key, message_key, cause_sig, cleared_ts}
+
+参数（配置，不写死）：
+- BUCKET[kind]：衰减桶长（线性按桶递减；非半衰期，沿用第五版 REF_CYCLE 口径）。
+- KEEP_CLEAR_WIN[kind]：cleared 条目保留窗口；TOMBSTONE_WIN：墓碑保留窗口。
+- 活跃上限 ACTIVE_MAX（建议 4）；单轮负向新增上限 1；confidence 阈值。
+- 不设 retry 队列。
+
+==============================================================
+三、修订后的完整更新伪代码
+==============================================================
+
+  def update_emotions(her_line, my_line, dialog_recent):
+      # 第一把锁：读快照（供模型参考 / 分叉诊断，不据此覆盖）
+      if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+          log("emotion lock busy, skip")
+          return
+      try:
+          cur = load_emotions_raw()          # 三态：缺失/合法/损坏（见五）
+          if cur is CORRUPT:
+              return
+          snapshot = deepcopy(cur.list)
+      finally:
+          EMOTION_LOCK.release()
+
+      # 锁外：模型判定（可失败；动作仅建议性）
+  acts = []
+  model_ok = False
+  try:
+      acts = model_decide_emotions(snapshot, her_line, my_line, dialog_recent)
+      model_ok = isinstance(acts, list)
+  except Exception:
+      acts = []
+      model_ok = False
+
+  # 第二把锁：重读 latest，先衰减，再安全合并
+  if not EMOTION_LOCK.acquire(blocking=True, timeout=LOCK_ACQUIRE_TIMEOUT):
+      log("emotion lock busy on save, skip")
+      return
+  try:
+      latest = load_emotions_raw()
+      if latest is CORRUPT:
+          return
+
+      decayed = apply_time_decay(latest.list)     # 确定性衰减，基于 latest 时间戳
+
+      if model_ok:
+          decayed = merge_actions(latest=decayed, snapshot=snapshot, acts=acts)
+      # 模型失败：decayed 即衰减结果，不叠加任何动作
+
+      # 多 key 同事务提交（emotions + 墓碑）
+      state_set_multi({"emotions": dump_json(decayed),
+                       "emotion_tombstones": dump_json(collect_tombstones(decayed))})
+  finally:
+      EMOTION_LOCK.release()
+
+merge_actions 规则：
+- add：message_key 已在 active/墓碑 → 跳过；event_key 相同且确信是同一事件 → 走强化；
+  确信不足 → 当新事件；活跃数达 ACTIVE_MAX → 拒绝新条目，保留已有。
+- raise：目标 emotion id 存在于 latest 才叠加，最多 +1，置 raised=true；消失 → 跳过。
+- soften / clear：目标存在才作用；消失/分叉 → 跳过。
+- 分叉不可对账：丢弃该动作（不入队），保留 latest。
+
+load_emotions_raw 三态：
+- key 缺失 → 空列表（新库）。
+- 合法 JSON → 列表。
+- 损坏 → 返回 CORRUPT + 原值，不写空、本次不落库。
+
+state_set_multi（新增设计）：
+  def state_set_multi(mapping):
+      with db() as c:
+          for k, v in mapping.items():
+              c.execute("INSERT INTO state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        (k, str(v)))
+      # 退出 with 统一 commit；异常整体 rollback
+
+==============================================================
+四、完整状态流转
+==============================================================
+
+1. 情绪产生（新事件）
+- 读取：latest + 墓碑；message_key/event_key 查重。
+- 修改：无匹配且未超上限 → 新增条目，写 message_key/event_key/raised=false。
+- 保存：emotions 事务提交。
+- 失败：无证据/confidence 不足 → 不新增；损坏 kv 保留原值。
+
+2. 同一条消息重复处理
+- 读取：message_key 匹配。
+- 修改：不重复产生、不重复强化。
+- 保存：无改动。
+- 失败：key 缺失按新库。
+
+3. 同一事件重复出现（不同消息）
+- 读取：event_key 匹配 active 条目。
+- 修改：未 raised → 强化一次并置 raised；已 raised → 不改。
+- 保存：更新目标条目。
+- 失败：目标消失 → 跳过。
+
+4. 不同事件（确信非同一事）
+- 读取：event_key 不同。
+- 修改：可并存；达 ACTIVE_MAX → 拒绝低优先级新条目，保留已有，不跨事件合并。
+- 保存：保留/更新已有。
+- 失败：分叉不可对账 → 丢弃动作。
+
+5. 自然衰减
+- 读取：各条目 last_decay_ts。
+- 修改：按 BUCKET 跨桶扣减；active→softening→cleared，cleared 写 cleared_ts。
+- 保存：emotions + 墓碑同事务。
+- 失败：kv 损坏 → 原样保留；模型失败不影响衰减保存。
+
+6. 交流缓和
+- 读取：目标条目。
+- 修改：soften 降档，last_decay_ts 重置 now，decay_source=soften。
+- 保存：缓和后条目。
+- 失败：目标消失/分叉 → 跳过。
+
+7. 情绪清除
+- 读取：目标条目。
+- 修改：intensity=0，status=cleared，写 cleared_ts；正文条目移除、event_key 进墓碑。
+- 保存：emotions 与 tombstone 在同一事务提交。
+- 失败：事务回滚，两边都不变。
+
+8. 墓碑生成与过期
+- 读取：emotion_tombstones。
+- 修改：cleared 时写入；到期清扫移除墓碑。
+- 保存：墓碑事务提交。
+- 失败：墓碑损坏不影响正文 emotions。
+
+9. 模型判定失败
+- 读取：snapshot 仅供参考。
+- 修改：不新增/强化/缓和/清除；衰减仍按 latest 落库；旧动作丢弃，不入重试。
+- 保存：衰减后的 latest。
+- 失败：kv 损坏 → 不保存，保留原值。
+
+10. 并发冲突
+- 读取：latest 与 snapshot 对照。
+- 修改：以 latest 为准；消失/分叉动作丢弃；不覆盖别人更新。
+- 保存：latest 合并结果。
+- 失败：不可对账 → 不写。
+
+11. 坏 JSON
+- 读取：区分缺失/合法/损坏。
+- 修改：损坏不生成空列表。
+- 保存：缺失可存空；损坏不写空。
+- 失败：原值保留，记日志，人工从备份恢复。
+
+12. 进程重启
+- 读取：kv 恢复 emotions / 墓碑，时间戳不丢；无 retry 需恢复。
+- 修改：启动跑一次清扫，按真实时间补算衰减与过期。
+- 保存：补算后状态。
+- 失败：单项损坏单独跳过。
+
+==============================================================
+五、一致性与并发测试方法
+==============================================================
+
+事务一致性：
+- 构造“清除情绪”路径，在 state_set_multi 提交前强制中断：断言 emotions 与 tombstone 要么都变、要么都不变，无单边残留。
+- 检查 state_set_multi 内多条写共享一个事务；异常时整体 rollback。
+
+并发：
+- 双线程并发 update_emotions，其一模型延迟；断言无丢失更新、无旧 snapshot 覆盖、模型调用不在持锁区间。
+- 第二把锁前人为改动 latest 强度/事件：断言合并以 latest 为准，消失/分叉动作被丢弃。
+
+去重：
+- 同 message_key 重复：不二次产生。
+- 同 event_key 不同消息：只 raise 一次。
+- 模型标注“不确定是否同一事”：按新事件，不模糊归并。
+- 达上限：新条目被拒绝，已有条目强度/起因不变。
+
+衰减与重启：
+- 重复调用不随次数跳变；重启后按真实时间补算；锁超时放弃后下轮补算不丢衰减。
+
+坏 JSON：
+- 三态分别构造；损坏时原值保留、不写空、有日志；修复后恢复正常。
+
+人格隔离：
+- 短期情绪不进 facts/self_profile；SYSTEM 最高优先级；无证据不入库；不出现强制情绪台词/表情。
+
+通用：任一失败路径不阻塞主回复；回滚 = 删除 emotions / tombstone 两个 state key，旧 state.mood 保留。
+
+==============================================================
+六、源码对应（已核实 / 新增设计）
+==============================================================
+
+【已核实可复用】
+- server.py:87 state 表；639–645 state_get/state_set（独立连接、独立提交）。
+- server.py:625 maybe_extract（后台时机、12 秒节流）；memory.py:470/477 daemon 线程。
+- server.py proactive_loop 后台循环（CHECK_EVERY、逐块 try/except；清扫可挂 purge_temp 同位置 5960 附近）。
+- server.py:797 save_msg 返回 lastrowid；web 9142 / QQ 6920 / 光遇 8974。
+- server.py:1912 call_dify；brain.py:100 build()；5913 bump_state（旧半成品并存）；1094 mood_word；7160 /api/status；brain.py:123 voice_mood。
+- 现有锁 2024/3768/4203；非阻塞 acquire 5172；impulses kv 6185。
+
+【新增设计（源码尚不存在，勿当已有能力）】
+- state key：emotions、emotion_tombstones（无 retry）。
+- 字段：message_key、event_key、raised、raise_count、cleared_ts、last_decay_ts 等。
+- 函数：load_emotions_raw / apply_time_decay / merge_actions / collect_tombstones / sweep_emotions / state_set_multi。
+- EMOTION_LOCK。不新建数据库表，不改 messages 结构。
+
+==============================================================
+七、仍然存在的风险
+==============================================================
+- event_key 依赖模型标注；早期可能出现归并过宽或过碎，需观察后再校准保守度。
+- 单进程线程锁足够；多进程/多副本下 kv 事务仍需乐观锁或分布式锁（当前不涉及）。
+- 上限 4 拒绝新事件后，新刺激只反映在既有情绪上；是否够用待线上观察。
+- flash 模型对证据把握度与 uncertain 的稳定性，待实测。
+
+边界声明：本稿所有结构、锁、函数、事务封装均为【新增设计】；线上仍是旧 state.mood 半成品，情绪判定结果未进入聊天链路。Phase 0/1 之外的编码、测试、上线需用户再次确认。

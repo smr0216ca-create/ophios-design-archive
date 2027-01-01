@@ -208,3 +208,63 @@ def test_child_stdout_limit_is_enforced():
     with pytest.raises(ModelCallError, match="child_output_limit_exceeded"):
         run_child([sys.executable, "-c", script], {"x": 1},
                   timeout=1, max_stdout_bytes=1024)
+
+
+def test_chat_adapter_enqueues_only_after_both_messages_persist_and_preserves_response():
+    from emotion_chat_adapter import enqueue_after_successful_chat
+
+    class Runtime:
+        def __init__(self):
+            self.tasks = []
+        def try_enqueue(self, task):
+            self.tasks.append(task)
+            return True
+
+    runtime = Runtime()
+    response = {"status": 200, "answer": "unchanged"}
+    context = {
+        "raw_source": "web", "is_call": False, "is_test": False, "test_on": "0",
+        "top_level": True, "main_success": True, "user_message_saved": True,
+        "assistant_message_saved": True, "message_id": 42,
+        "current_message": "hello",
+        "finite_context": [{"role": "user", "content": "earlier"}],
+    }
+    returned = enqueue_after_successful_chat(runtime, context, response)
+    assert returned is response
+    assert len(runtime.tasks) == 1
+    assert runtime.tasks[0]["msg_key"] == "msg_42"
+    assert runtime.tasks[0]["finite_context"] == [
+        {"role": "user", "content": "earlier"}]
+
+    runtime.tasks.clear()
+    context["assistant_message_saved"] = False
+    assert enqueue_after_successful_chat(runtime, context, response) is response
+    assert runtime.tasks == []
+
+
+def test_budget_ledger_is_shared_across_processes(tmp_path):
+    import multiprocessing
+
+    path = str(tmp_path / "shared-budget.db")
+    BudgetLedger(path, daily_limit=100)
+
+    def reserve_worker(db_path, results):
+        ledger = BudgetLedger(db_path, daily_limit=100)
+        try:
+            ledger.reserve("2027-01-02", 30)
+            results.put(True)
+        except BudgetError:
+            results.put(False)
+
+    ctx = multiprocessing.get_context("spawn")
+    results = ctx.Queue()
+    workers = [ctx.Process(target=reserve_worker, args=(path, results))
+               for _ in range(6)]
+    for process in workers:
+        process.start()
+    for process in workers:
+        process.join(10)
+        assert process.exitcode == 0
+    outcomes = [results.get(timeout=2) for _ in workers]
+    assert sum(outcomes) == 3
+    assert BudgetLedger(path, daily_limit=100).used_tokens("2027-01-02") == 90

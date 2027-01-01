@@ -351,3 +351,148 @@ def test_child_timeout_keeps_reservation_charged(tmp_path):
     with pytest.raises(ChildTimeout):
         caller({"emotions": [], "tombstones": []})
     assert ledger.used_tokens("2027-01-02") == 35
+
+
+def test_local_http_provider_end_to_end_without_vendor_sdk(tmp_path):
+    """预算预扣→隔离子进程→本地 HTTP mock→usage 结算，全程不接真实供应商。"""
+    import http.server
+    import json
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length))
+            assert payload["max_output_tokens"] == 32
+            body = json.dumps({
+                "ok": True, "actions": [{"type": "noop"}],
+                "usage": {"complete": True, "input_tokens": 7, "output_tokens": 3},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = "http://127.0.0.1:%d/" % server.server_port
+        script = (
+            "import sys,json,urllib.request\\n"
+            "r=json.loads(sys.stdin.buffer.read())\\n"
+            "q=urllib.request.Request(" + repr(url) + ","
+            "data=json.dumps(r).encode(),headers={'Content-Type':'application/json'},method='POST')\\n"
+            "with urllib.request.urlopen(q) as x: print(x.read().decode())\\n"
+        )
+        ledger = BudgetLedger(str(tmp_path / "e2e-budget.db"), daily_limit=500)
+        caller = BudgetedModelCaller(
+            ledger=ledger, day_key="2027-01-02",
+            request_builder=lambda inputs: {"messages": [{"role": "user", "content": inputs["text"]}]},
+            token_counter=lambda request: 20,
+            child_command=[sys.executable, "-c", script],
+            max_output_tokens=32, protocol_overhead_tokens=8,
+            timeout=3, runner=run_child,
+        )
+        actions = caller({"text": "local test"})
+        assert actions == [{"type": "noop"}]
+        # 20 + 32 + 8 reserved, then reconciled to actual 7 + 3.
+        assert ledger.used_tokens("2027-01-02") == 10
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_real_http_request_blocked_forever_is_killed_by_parent_timeout():
+    """真实 HTTP socket read 阻塞；父进程必须终止发起请求的子进程。"""
+    import http.server
+    import threading
+
+    release = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            release.wait(10)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"late")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = "http://127.0.0.1:%d/" % server.server_port
+    script = (
+        "import urllib.request\\n"
+        "urllib.request.urlopen(" + repr(url) + ")"
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(ChildTimeout, match="hard_timeout"):
+            run_child([sys.executable, "-c", script], {"request": "blocked"},
+                      timeout=0.35)
+        assert time.monotonic() - started < 3
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_child_crash_after_reservation_keeps_budget_unknown(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "crash.db"), daily_limit=500)
+    caller = BudgetedModelCaller(
+        ledger=ledger, day_key="2027-01-02",
+        request_builder=lambda x: {"x": x},
+        token_counter=lambda x: 10,
+        child_command=[sys.executable, "-c", "raise SystemExit(9)"],
+        max_output_tokens=20, protocol_overhead_tokens=5,
+        timeout=2, runner=run_child,
+    )
+    with pytest.raises(ModelCallError, match="child_nonzero_exit"):
+        caller({"text": "crash"})
+    # Unknown usage never refunds the full reservation.
+    assert ledger.used_tokens("2027-01-02") == 35
+
+
+def test_worker_recovers_after_task_exception_and_releases_dedupe():
+    from emotion_runtime import EmotionRuntime, RuntimeConfig
+
+    completed = []
+    failures = []
+
+    def processor(task):
+        if task["msg_key"] == "msg_bad":
+            raise RuntimeError("synthetic worker crash")
+        completed.append(task["msg_key"])
+
+    runtime = EmotionRuntime(
+        RuntimeConfig(enabled=True, queue_size=4, workers=1, drain_timeout_sec=1),
+        processor,
+        logger=lambda event, reason=None: failures.append((event, reason)),
+    )
+    try:
+        assert runtime.try_enqueue({"msg_key": "msg_bad"})
+        assert runtime.try_enqueue({"msg_key": "msg_good"})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if "msg_good" in completed:
+                break
+            time.sleep(0.02)
+        assert completed == ["msg_good"]
+        assert ("task_failed", "worker_exception") in failures
+        assert runtime.try_enqueue({"msg_key": "msg_bad"})
+    finally:
+        runtime.close()

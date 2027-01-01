@@ -404,19 +404,29 @@ class EmotionRuntime:
             return False
         if not self._threads:
             self.start()
-        try:
-            accepted = self.tasks.put_nowait(task)
-            if not accepted:
-                self.logger("queue_dropped", "full_or_duplicate")
-            return accepted
-        except Exception:
-            self.logger("enqueue_failed", "internal_error")
-            return False
+        # Serialize enqueue against close: once shutdown begins, no new work is accepted.
+        with self._start_lock:
+            if self._stop.is_set():
+                return False
+            try:
+                accepted = self.tasks.put_nowait(task)
+            except Exception:
+                self.logger("enqueue_failed", "internal_error")
+                return False
+        if not accepted:
+            self.logger("queue_dropped", "full_or_duplicate")
+        return accepted
 
     def _worker(self):
-        while not self._stop.is_set():
+        while True:
+            if self._stop.is_set():
+                deadline = self._drain_deadline
+                if deadline is None or time.monotonic() >= deadline:
+                    break
+                if self.tasks.queue.empty():
+                    break
             try:
-                task = self.tasks.get(timeout=0.2)
+                task = self.tasks.get(timeout=0.05)
             except queue.Empty:
                 continue
             try:
@@ -428,12 +438,16 @@ class EmotionRuntime:
                 self.tasks.complete(task)
 
     def close(self):
-        deadline = time.monotonic() + max(0.0, self.config.drain_timeout_sec)
-        self._drain_deadline = deadline
-        self._stop.set()
+        with self._start_lock:
+            if not self._stop.is_set():
+                self._drain_deadline = (
+                    time.monotonic() + max(0.0, self.config.drain_timeout_sec)
+                )
+                self._stop.set()
+            deadline = self._drain_deadline or time.monotonic()
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        # Remaining in-memory tasks are intentionally abandoned (best-effort queue).
+        # Any work still queued after the drain deadline is intentionally abandoned.
 
 
 def process_task_with_phase2(task, *, db_path, model_caller_factory,

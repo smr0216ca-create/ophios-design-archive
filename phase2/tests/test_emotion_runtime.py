@@ -269,3 +269,85 @@ def test_budget_ledger_is_shared_across_processes(tmp_path):
     outcomes = [results.get(timeout=2) for _ in workers]
     assert sum(outcomes) == 3
     assert BudgetLedger(path, daily_limit=100).used_tokens("2027-01-02") == 90
+
+
+def test_reserved_budget_survives_ledger_reopen(tmp_path):
+    path = str(tmp_path / "persistent.db")
+    first = BudgetLedger(path, daily_limit=100)
+    reservation = first.reserve("2027-01-02", 55)
+    reopened = BudgetLedger(path, daily_limit=100)
+    assert reopened.used_tokens("2027-01-02") == 55
+    with pytest.raises(BudgetError):
+        reopened.reserve("2027-01-02", 50)
+    assert reservation.request_id
+
+
+def test_concurrent_duplicate_settlement_refunds_only_once(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "settle.db"), daily_limit=100)
+    reservation = ledger.reserve("2027-01-02", 80)
+    outcomes = []
+    lock = threading.Lock()
+
+    def settle():
+        value = ledger.settle(reservation.request_id, 20)
+        with lock:
+            outcomes.append(value)
+
+    threads = [threading.Thread(target=settle) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes) == [False, True]
+    assert ledger.used_tokens("2027-01-02") == 20
+
+
+def test_disabled_runtime_never_starts_worker_or_enqueues():
+    from emotion_runtime import EmotionRuntime, RuntimeConfig
+
+    runtime = EmotionRuntime(RuntimeConfig(enabled=False), lambda task: None)
+    assert runtime.try_enqueue({"msg_key": "msg_1"}) is False
+    assert runtime._threads == []
+    runtime.close()
+
+
+def test_chat_adapter_swallows_enqueue_failure_and_preserves_main_response():
+    from emotion_chat_adapter import enqueue_after_successful_chat
+
+    class BrokenRuntime:
+        def try_enqueue(self, task):
+            raise RuntimeError("must_not_escape")
+
+    response = {"status": 200, "answer": "still returned"}
+    context = {
+        "raw_source": "qq", "is_call": False, "is_test": False, "test_on": "0",
+        "top_level": True, "main_success": True, "user_message_saved": True,
+        "assistant_message_saved": True, "message_id": 8, "current_message": "hi",
+    }
+    assert enqueue_after_successful_chat(BrokenRuntime(), context, response) is response
+
+
+def test_child_simultaneous_pipe_pressure_is_bounded():
+    script = (
+        "import os,time; "
+        "for i in range(200): "
+        " os.write(1,b'x'*4096); os.write(2,b'y'*4096)"
+    )
+    with pytest.raises(ModelCallError, match="child_output_limit_exceeded"):
+        run_child([sys.executable, "-c", script], {"x": 1},
+                  timeout=2, max_stdout_bytes=8192, max_stderr_bytes=8192)
+
+
+def test_child_timeout_keeps_reservation_charged(tmp_path):
+    ledger = BudgetLedger(str(tmp_path / "timeout.db"), daily_limit=1000)
+
+    def timeout_runner(*args, **kwargs):
+        raise ChildTimeout("simulated_timeout")
+
+    caller = BudgetedModelCaller(
+        ledger=ledger, day_key="2027-01-02", request_builder=lambda x: {"x": x},
+        token_counter=lambda x: 10, child_command=["unused"],
+        max_output_tokens=20, protocol_overhead_tokens=5, runner=timeout_runner)
+    with pytest.raises(ChildTimeout):
+        caller({"emotions": [], "tombstones": []})
+    assert ledger.used_tokens("2027-01-02") == 35

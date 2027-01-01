@@ -382,6 +382,7 @@ class EmotionRuntime:
         self.logger = logger or (lambda event, reason=None: None)
         self.tasks = BoundedTaskQueue(config.queue_size)
         self._stop = threading.Event()
+        self._drain_deadline = None
         self._threads = []
         self._start_lock = threading.Lock()
 
@@ -427,8 +428,9 @@ class EmotionRuntime:
                 self.tasks.complete(task)
 
     def close(self):
-        self._stop.set()
         deadline = time.monotonic() + max(0.0, self.config.drain_timeout_sec)
+        self._drain_deadline = deadline
+        self._stop.set()
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
         # Remaining in-memory tasks are intentionally abandoned (best-effort queue).

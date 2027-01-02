@@ -1,0 +1,91 @@
+Ophios Phase 2 正式接入代码说明（隔离分支交付，未部署）
+日期：2027-01-02
+接入基线：线上 /opt/ophios/server.py
+基线 SHA-256：fb4d6495b904fbd8ec77acd002e6903d8fbe2397dd5a80ed93bb249a67640dde
+基线行数：9465
+代码提交：4c75451d3aad5ba93cd4d5bcbb812edac9ef5e7b
+说明：本报告只说明隔离分支中的实际接入实现；未部署、未重启、未启用真实模型、未写入线上数据库。
+
+一、本次修改/新增的文件
+1) 新增 phase2/emotion_server_integration.py
+   - 线上 server.py 的默认关闭接入胶水。
+   - 负责：环境开关、独立情绪数据库校验与初始化、运行时创建、成功聊天入队、
+     安全关闭、错误吞掉并原样返回主聊天响应。
+2) 新增 phase2/apply_server_emotion_patch.py
+   - 对当前线上 server.py（仅接受 SHA-256 精确匹配上述基线）应用最小补丁的脚本。
+   - 只读取输入并写出新文件，拒绝原地覆盖 /opt/ophios/server.py；支持编译校验。
+3) 新增 phase2/tests/test_server_emotion_integration.py
+   - 10 个隔离测试：默认关闭、数据库隔离拒绝、时区必填、provider 未配置保持关闭、
+     独立情绪库入队、拒绝非白名单来源、补丁锚点/指纹校验、异常回退。
+4) 未修改冻结文件：phase2/emotion.py、phase2/emotion_store.py、
+   phase2/tests/test_emotion.py、phase2/tests/test_sqlite_store.py。
+5) 未上传原始线上 server.py；本地试打补丁输出仅存在受控临时目录，未提交公开仓库。
+
+二、情绪系统如何进入聊天流程
+补丁只在三个位置进入 server.py：
+1) 导入处增加带 fallback 的胶水导入；导入失败时提供空操作函数，不影响主聊天。
+2) 读取 source 时，在原有归一化之前额外保留 raw_chat_source（字符串原始值，strip 但不 lower）。
+   原有 chat_src 归一化、白名单（web/qq/sky）和后续聊天逻辑保持原样。
+3) 两个成功路径在消息落库后调用 server_chat_success：
+   - direct_hit 提前返回分支（原 9172 附近）：用户消息已保存、AI 回答/图片 save_msg 后，
+     在 self._json 返回前入队；assistant_message_saved 仅在 save_msg 返回 ID 时为真。
+   - 正常回复收尾分支（原 9416 附近）：用户消息与所有 AI 文本/图片 save_msg 完成后、
+     maybe_extract 与 self._json 返回前入队；assistant_message_saved 仅在至少一条
+     AI 消息成功落库时为真。
+   - 传入 top_level=True、user_message_saved=(cur_id is not None)、message_id=cur_id；
+     finite_context 为空数组，不向情绪模型发送完整聊天历史。
+4) 入队资格沿用 Phase 2 既有 should_ingest：raw_source 必须严格为 web/qq、
+   is_call=False、is_test=False、test_on!='1'、top_level=True、成功路径成立、
+   message_id 为正整数；不满足者不调用情绪任务。
+5) 关闭流程：serve_forever 外层增加 try/finally，退出时调用 close_server_integration，
+   不改变服务主循环行为。
+
+三、情绪数据库与原记忆数据库如何隔离
+1) 默认关闭：OPHIOS_EMOTION != '1' 时不创建运行时、不创建情绪数据库文件、不打开任何数据库。
+2) 独立情绪库：默认路径为 <ROOT>/ophios_emotion.db；可用 OPHIOS_EMOTION_DB 显式指定。
+   预算账本默认与情绪库同文件（可通过 OPHIOS_EMOTION_BUDGET_DB 单独指定）。
+3) 强隔离校验：情绪库或预算库的 realpath 与记忆库 DB_PATH 相同，或已存在同一 inode，
+   直接拒绝启用（emotion_db_not_isolated / budget_db_not_isolated）。
+4) 只对独立情绪库初始化 state(k,v) 表并设置 busy_timeout=10000、尝试 WAL；
+   不创建、不修改、不迁移记忆库中的 messages/state/facts/mem_log/links/knowledge 等表。
+5) 情绪任务写入只走 Phase 2 冻结的 SQLiteEmotionStore（BEGIN IMMEDIATE、三 key 事务），
+   连接目标为独立情绪库；不会触碰 ophios.db。
+
+四、如何确保关闭情绪功能时原有功能不受影响
+1) OPHIOS_EMOTION 默认 0；关闭时 server_chat_success 立即原样返回 response。
+2) 入队在 try/except 保护中执行；任何导入、配置、数据库或运行时异常都不会传播到聊天响应。
+3) 情绪任务只在后台 worker 线程执行，有界队列 try_enqueue 不阻塞主聊天线程。
+4) 只有用户消息与 AI 消息均成功落库后才允许入队；落库失败/无 AI 消息时不产生情绪任务。
+5) 未配置 provider 适配器时，即使 OPHIOS_EMOTION=1 也保持关闭（provider_adapter_not_configured），
+   不会用占位 worker 消耗预算或写情绪状态。
+6) 真实供应商未接入；本实现没有放宽每日全局 50,000 Token 上限（DEFAULT_DAILY_TOKEN_LIMIT=50000）。
+   当前默认 token_counter 为保守字节上界占位，待真实 tokenizer 对齐验证。
+
+五、本地补丁试应用与测试结果
+1) 对当前线上 server.py 的本地副本应用补丁脚本成功：
+   - 输入 SHA-256：fb4d6495b904fbd8ec77acd002e6903d8fbe2397dd5a80ed93bb249a67640dde
+   - 输出行数：9532
+   - 输出 SHA-256：5f4f5d0bc9321fa4f8a6a333510b724f44873313177483eca8c87f8870360767
+   - py_compile 编译检查通过。
+   - 该输出仅在受控临时目录，未部署到 /opt/ophios，也未上传 GitHub。
+2) 新增 10 项接入胶水测试：10 passed。
+3) 完整隔离测试：225 passed, 5 skipped（约 65.56 秒；Python 3.12.11 / pytest 9.2.0）。
+4) 跳过项包含冻结的 T74 测试；本报告不将隔离测试表述为生产验证。
+
+六、记忆备份和恢复验证结果（尚未完成，阻塞项）
+1) 当前受限部署账号对 /opt/ophios/ophios.db 无读写权限（文件 0600、所有者 ubuntu），
+   按授权边界未绕过权限，也未尝试读取或写入数据库。
+2) 因此“原有记忆资产完整备份及可恢复性验证”本轮未完成：
+   - 尚未生成由有权限账号执行的完整、一致备份；
+   - 尚未在隔离恢复目录验证 integrity_check、表行数/关键数据一致性和可读性。
+3) 现有服务器 backup_db() 使用 shutil.copy2 每小时复制 DB 文件；在服务运行中不能替代
+   事务一致性备份验证，且未覆盖全部辅助记忆文件，不应据此宣称“已可恢复”。
+4) 在授权账号完成可恢复备份验证前，不得对线上记忆资产做任何写操作，也不得应用补丁或部署。
+
+七、尚未解决的问题 / 生产接入阻塞项
+1) 记忆资产完整备份与恢复演练未完成（需授权账号执行，当前 P0 阻塞）。
+2) 真实模型供应商适配器、真实 tokenizer/usage 对齐、50,000 硬上限实测与预算时区确认尚未完成；
+   当前 provider 默认未配置，情绪系统处于 fail-closed 关闭状态。
+3) 补丁仅本地试应用，未部署、未重启、未进行线上启用后的聊天/记忆/情绪联调验证。
+4) 生产进程实际并发与 SQLite 锁等待影响仍需在授权后验证；本实现采用独立情绪库降低对记忆库的影响。
+5) 当前默认关闭，因此“玄逸真正拥有情绪状态更新”还需完成上述备份验证与真实 provider 配置后才能开启。

@@ -74,13 +74,6 @@ def _log(report, status, **fields):
     if isinstance(report, dict):
         report.clear()
         report.update(data)
-    try:
-        _p = "/tmp/ophios_emotion_status.jsonl"
-        with open(_p, "a", encoding="utf-8") as _f:
-            _f.write(json.dumps(data, ensure_ascii=False, default=str) + "\n")
-        os.chmod(_p, 0o644)
-    except Exception:
-        pass
     if status not in ("prepared", "applied", "disabled_by_flag", "skipped_tag",
                       "skipped_test", "skipped_message_id", "aborted"):
         try:
@@ -232,17 +225,8 @@ def inject_messages(messages, ctx):
         last = messages[-1]
         if isinstance(last, dict) and last.get("role") == "user" and isinstance(last.get("content"), str):
             last["content"] = last["content"] + "\n\n" + prompt
-            _how = "appended_to_last_user"
         else:
             messages.append({"role": "user", "content": prompt})
-            _how = "appended_new_user"
-        try:
-            with open("/tmp/ophios_emotion_raw_debug.json", "w", encoding="utf-8") as _f:
-                json.dump({"inject": _how, "msgs": len(messages), "last_role": last.get("role") if isinstance(last, dict) else None,
-                           "prompt_len": len(prompt), "last_len": len(messages[-1].get("content", ""))}, _f, ensure_ascii=False)
-            os.chmod("/tmp/ophios_emotion_raw_debug.json", 0o644)
-        except Exception:
-            pass
         return messages
     except Exception:
         return messages
@@ -300,14 +284,6 @@ def finish_chat(root, memory_db_path, ctx, raw, *, report=None):
         if not isinstance(ctx, dict):
             return raw
         cleaned, actions, status, block_text = split_response(raw)
-        try:
-            with open("/tmp/ophios_emotion_raw_debug.json", "w", encoding="utf-8") as _f:
-                json.dump({"status": status, "raw_len": len(raw) if isinstance(raw, str) else None,
-                           "raw_tail": (raw[-400:] if isinstance(raw, str) else ""),
-                           "block": block_text[:1200], "actions": actions}, _f, ensure_ascii=False, default=str)
-            os.chmod("/tmp/ophios_emotion_raw_debug.json", 0o644)
-        except Exception:
-            pass
         if status != "ok":
             _abort_reservation(ctx)
             _log(report, status)
@@ -342,7 +318,6 @@ def finish_chat(root, memory_db_path, ctx, raw, *, report=None):
             store = emotion_store.SQLiteEmotionStore(
                 ctx["db_path"], timeout=2.0, busy_timeout_ms=2000)
             try:
-                _valid, _rejected = emotion.sanitize_actions(actions)
                 res = emotion.update_emotions(
                     make_msg_key(ctx["message_id"]),
                     lambda inputs, timeout=None: actions,
@@ -351,13 +326,9 @@ def finish_chat(root, memory_db_path, ctx, raw, *, report=None):
             finally:
                 store.close()
             _log(report, "applied", result=(res or {}).get("status"),
-                 actions=len(actions), valid=len(_valid),
-                 rejected=[d.get("reason") for d in _rejected][:12],
-                 ops=[a.get("op") for a in actions if isinstance(a, dict)][:12],
-                 block_len=len(block_text), settled=actual)
-        except Exception as _exc:
-            _log(report, "apply_failed", settled=actual, exc=type(_exc).__name__,
-                 msg=str(_exc)[:120])
+                 actions=len(actions), settled=actual)
+        except Exception:
+            _log(report, "apply_failed", settled=actual)
         return cleaned
     except Exception:
         _abort_reservation(ctx)

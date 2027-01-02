@@ -1,0 +1,61 @@
+Ophios Phase 2 生产 provider 注入通道修正说明
+日期：2027-01-02
+基线提交：448660ededbd1a5ad1e199b56cff4f6b73b4998a
+性质：只修复生产入口 provider 注入通道；未部署、未重启、未触碰线上数据库
+
+一、修正的问题
+此前 EmotionServerIntegration 支持 model_caller_factory 参数，但正式入口
+server_chat_success() / _get_bridge() 没有把真实 provider factory 传入；
+apply_server_emotion_patch.py 生成的 server.py 也没有 provider 配置入口。
+直接构造对象注入 fake provider 能通过测试，但正式聊天入口没有可审计的注入路径。
+
+二、修正后的生产注入方式
+1) 新增 phase2/emotion_provider_adapter.py，作为唯一显式代码注入位：
+   - 模块级 PRODUCTION_PROVIDER_FACTORY 默认 None；
+   - get_production_provider_factory() 只返回可调用工厂，否则返回 None；
+   - 不读取环境变量，没有 READY/开关标记，不包含任何 API Key 或凭据。
+2) 由经过审查的真实 provider adapter 实现 factory(task) -> model_caller 后，
+   在代码中显式赋值给 PRODUCTION_PROVIDER_FACTORY；这是代码变更、可由 Git 审计。
+   当前该值保持 None，真实供应商 adapter 仍未实现/未配置/未验证。
+3) apply_server_emotion_patch.py 生成的 server.py：
+   - 导入 get_production_provider_factory as _emotion_provider_factory；
+   - 导入失败时 fallback 为返回 None 的空函数；
+   - direct_hit 与正常回复两个成功分支调用 server_chat_success 时，显式传入
+     provider_factory_getter=_emotion_provider_factory。
+4) server_chat_success() 解析 getter；只有返回 callable 工厂时才传给
+   _get_bridge(..., model_caller_factory=factory) 并进入 EmotionServerIntegration。
+   未配置、getter 抛异常、getter 返回 None 或不可调用对象时：
+   enabled=False、reason=provider_adapter_not_configured，且不初始化情绪数据库、
+   不启动 worker、不写预算账本、不预扣每日 50,000 Token。
+5) _get_bridge() 支持从“未配置 provider 的关闭桥”重建为显式注入 factory 的桥；
+   一旦提供真实 factory，正式入口对象会真正拿到并传入 model_caller_factory。
+
+三、修改文件
+- 新增 phase2/emotion_provider_adapter.py
+- 修改 phase2/emotion_server_integration.py
+- 修改 phase2/apply_server_emotion_patch.py
+- 修改 phase2/tests/test_server_emotion_integration.py
+- 新增本报告
+四个 Phase 2 冻结文件未修改，main 未修改，未触碰线上记忆数据库。
+
+四、测试与补丁验证
+1) 接入测试：13 passed。新增覆盖：
+   - 默认 provider getter 返回 None 时，正式 server_chat_success 入口保持关闭，
+     不创建情绪数据库；
+   - 通过代码级 PRODUCTION_PROVIDER_FACTORY 注入 fake 真实工厂后，正式入口
+     server_chat_success(provider_factory_getter=...) 能将 factory 传入运行时，
+     后台 worker 实际处理任务；
+   - 补丁输出包含 adapter 导入及两处 provider_factory_getter 传参；
+   - OPHIOS_EMOTION_PROVIDER_READY=1 仍不能绕过真实 provider 检查。
+2) 完整隔离测试：228 passed, 5 skipped（约 64.65 秒）。
+3) 对线上 server.py 基线副本重新应用补丁并 py_compile 通过：
+   input SHA-256  fb4d6495b904fbd8ec77acd002e6903d8fbe2397dd5a80ed93bb249a67640dde
+   output SHA-256 79f36e4510a29e50bc9285eaf4345dc9f290d7cbdcbec7f833e6165010bd432e
+   output 行数 9540
+   输出只在本地受控临时目录，未部署、未上传原始 server.py。
+
+五、仍未解决
+- 真实供应商 adapter 仍未实现、未配置、未验证；当前正式入口默认 fail-closed，
+  情绪系统保持关闭。
+- 真实 Tokenizer/usage 对齐、每日 50,000 硬上限实测和预算时区确认仍未完成。
+- 线上记忆资产完整备份与恢复验证仍待有权限账号完成，未完成前不部署。

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """线上 server.py 情绪接入胶水的隔离测试；不启动 server.py、不接触线上。"""
 import hashlib
+import os
 import sqlite3
 import sys
 import threading
@@ -11,9 +12,11 @@ PHASE2 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PHASE2))
 
 import apply_server_emotion_patch as patcher
+import emotion_provider_adapter as provider_adapter
 from emotion_server_integration import (
     DEFAULT_DAILY_TOKEN_LIMIT,
     EmotionServerIntegration,
+    close_server_integration,
     conservative_token_upper_bound,
     init_emotion_db,
     server_chat_success,
@@ -92,6 +95,62 @@ def test_requires_provider_adapter_before_enabling(tmp_path):
     assert bridge.reason == "provider_adapter_not_configured"
     assert not (tmp_path / "ophios_emotion.db").exists()
     bridge.close()
+
+
+def test_default_production_provider_getter_is_fail_closed(tmp_path):
+    assert provider_adapter.get_production_provider_factory() is None
+    memory_db = tmp_path / "ophios.db"
+    memory_db.write_bytes(b"memory")
+    env = _base_env(tmp_path)
+    env.pop("OPHIOS_EMOTION_PROVIDER_READY", None)
+    # 通过正式入口的 getter 路径验证：没有真实 adapter 时保持关闭且不建库。
+    old = {k: os.environ.get(k) for k in env}
+    try:
+        os.environ.update(env)
+        response = {"answer": "原响应"}
+        out = server_chat_success(
+            tmp_path, memory_db,
+            provider_factory_getter=provider_adapter.get_production_provider_factory,
+            **_valid_context(response=response))
+        assert out is response
+        assert not (tmp_path / "ophios_emotion.db").exists()
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        close_server_integration(tmp_path, memory_db)
+
+
+def test_production_entry_getter_passes_real_injected_provider_factory(tmp_path, monkeypatch):
+    memory_db = tmp_path / "ophios.db"
+    memory_db.write_bytes(b"memory")
+    env = _base_env(tmp_path)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    called = threading.Event()
+
+    def fake_factory(task):
+        def caller(inputs, timeout=None):
+            called.set()
+            return []
+        return caller
+
+    # 通过唯一显式代码注入位注册真实 adapter 工厂（不是环境变量）。
+    monkeypatch.setattr(provider_adapter, "PRODUCTION_PROVIDER_FACTORY", fake_factory)
+    assert provider_adapter.get_production_provider_factory() is fake_factory
+    try:
+        response = {"answer": "我在"}
+        out = server_chat_success(
+            tmp_path, memory_db,
+            provider_factory_getter=provider_adapter.get_production_provider_factory,
+            **_valid_context(response=response))
+        assert out is response
+        assert called.wait(3.0), "production entry did not pass provider factory to runtime"
+        assert (tmp_path / "ophios_emotion.db").exists()
+    finally:
+        close_server_integration(tmp_path, memory_db)
 
 
 def test_provider_ready_env_cannot_enable_placeholder_worker(tmp_path):
@@ -220,6 +279,9 @@ def test_patch_script_applies_all_anchors_and_refuses_wrong_sha(tmp_path):
     )
     patched = patcher.apply_patch(skeleton)
     assert patched.count("_emotion_server_chat_success(") == 3  # import + 2 call sites
+    assert patched.count('provider_factory_getter=_emotion_provider_factory') == 2
+    assert 'from phase2.emotion_provider_adapter import' in patched
+    assert 'get_production_provider_factory as _emotion_provider_factory' in patched
     assert patched.count('raw_source=raw_chat_source') == 2
     assert 'assistant_message_saved=direct_ai_saved' in patched
     assert 'assistant_message_saved=normal_ai_saved' in patched

@@ -220,21 +220,41 @@ _BRIDGES = {}
 _BRIDGES_LOCK = threading.Lock()
 
 
-def _get_bridge(root, memory_db_path, logger=None):
+def _resolve_provider_factory(provider_factory_getter):
+    """代码级 provider 工厂解析；任何异常或非 callable 一律视为未配置。"""
+    try:
+        if not callable(provider_factory_getter):
+            return None
+        factory = provider_factory_getter()
+        return factory if callable(factory) else None
+    except Exception:
+        return None
+
+
+def _get_bridge(root, memory_db_path, logger=None, model_caller_factory=None):
     key = (os.path.realpath(root), os.path.realpath(memory_db_path))
     with _BRIDGES_LOCK:
         bridge = _BRIDGES.get(key)
+        if bridge is not None and (not bridge.enabled
+                                   and bridge.reason == "provider_adapter_not_configured"
+                                   and callable(model_caller_factory)):
+            bridge.close()
+            bridge = None
         if bridge is None:
             bridge = EmotionServerIntegration(
-                root, memory_db_path, logger=logger)
+                root, memory_db_path, logger=logger,
+                model_caller_factory=model_caller_factory)
             _BRIDGES[key] = bridge
         return bridge
 
 
-def server_chat_success(root, memory_db_path, *, response=None, logger=None, **kwargs):
+def server_chat_success(root, memory_db_path, *, response=None, logger=None,
+                        provider_factory_getter=None, **kwargs):
     """供 server.py 成功分支调用的安全入口；始终返回 response，不抛出。"""
     try:
-        bridge = _get_bridge(root, memory_db_path, logger=logger)
+        factory = _resolve_provider_factory(provider_factory_getter)
+        bridge = _get_bridge(root, memory_db_path, logger=logger,
+                             model_caller_factory=factory)
         return bridge.on_chat_success(response=response, **kwargs)
     except Exception:
         return response
@@ -251,6 +271,8 @@ def close_server_integration(root, memory_db_path):
         pass
 
 
-def integration_status(root, memory_db_path, logger=None):
-    bridge = _get_bridge(root, memory_db_path, logger=logger)
+def integration_status(root, memory_db_path, logger=None, provider_factory_getter=None):
+    factory = _resolve_provider_factory(provider_factory_getter)
+    bridge = _get_bridge(root, memory_db_path, logger=logger,
+                         model_caller_factory=factory)
     return bridge.status()

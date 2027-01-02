@@ -1,0 +1,28 @@
+Ophios Phase 2 缓存 bridge fail-closed 边界修正说明
+日期：2027-01-02
+基线提交：f508cae44ec2ade7663309868a75dd1fc7b1fff7
+性质：只修复 provider getter 异常/非 callable 时复用旧启用 bridge 的边界；未部署、未重启、未触碰线上数据库
+
+一、问题
+若进程已缓存启用状态的 EmotionServerIntegration，之后 provider getter 抛异常或返回非 callable，
+原 _get_bridge() 在解析结果为 None 时仍可能复用旧的启用 bridge，不符合“provider 异常即 fail-closed”的承诺。
+
+二、修正
+- _get_bridge() 在传入的 model_caller_factory 不是 callable 时：
+  若缓存 bridge 处于 enabled 状态，立即 bridge.close() 并移除该缓存，重建为关闭状态的 bridge；
+  新 bridge 因无 provider 返回 enabled=False、reason=provider_adapter_not_configured，
+  且不会创建情绪数据库、启动 worker 或预扣预算。
+- provider getter 抛异常时 _resolve_provider_factory 返回 None，同样触发上述关闭逻辑。
+- 显式注入合法 callable factory 时，仍可从关闭状态重建为启用状态；正常静态配置路径不变。
+- 未改变独立情绪数据库、默认关闭、记忆隔离、冻结文件与 server.py 补丁注入点。
+
+三、修改文件
+- phase2/emotion_server_integration.py
+- phase2/tests/test_server_emotion_integration.py
+- 新增本报告
+四个 Phase 2 冻结文件未修改，main 未修改，未触碰线上记忆数据库。
+
+四、测试
+- 接入测试：14 passed（新增缓存启用后再遇 getter 异常/非 callable 的关闭测试）。
+- 完整隔离测试：229 passed, 5 skipped（约 64.74 秒）。
+- 未部署、未重启线上服务。

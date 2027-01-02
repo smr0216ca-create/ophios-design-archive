@@ -235,6 +235,11 @@ def _get_bridge(root, memory_db_path, logger=None, model_caller_factory=None):
     key = (os.path.realpath(root), os.path.realpath(memory_db_path))
     with _BRIDGES_LOCK:
         bridge = _BRIDGES.get(key)
+        if bridge is not None and not callable(model_caller_factory):
+            # fail-closed: getter 异常/不可调用时不能继续沿用旧的启用缓存。
+            if bridge.enabled:
+                bridge.close()
+                bridge = None
         if bridge is not None and (not bridge.enabled
                                    and bridge.reason == "provider_adapter_not_configured"
                                    and callable(model_caller_factory)):

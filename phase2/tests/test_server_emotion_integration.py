@@ -19,6 +19,7 @@ from emotion_server_integration import (
     close_server_integration,
     conservative_token_upper_bound,
     init_emotion_db,
+    integration_status,
     server_chat_success,
 )
 
@@ -149,6 +150,60 @@ def test_production_entry_getter_passes_real_injected_provider_factory(tmp_path,
         assert out is response
         assert called.wait(3.0), "production entry did not pass provider factory to runtime"
         assert (tmp_path / "ophios_emotion.db").exists()
+    finally:
+        close_server_integration(tmp_path, memory_db)
+
+
+def test_cached_enabled_bridge_closes_when_provider_getter_fails_or_noncallable(tmp_path, monkeypatch):
+    memory_db = tmp_path / "ophios.db"
+    memory_db.write_bytes(b"memory")
+    env = _base_env(tmp_path)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    called = threading.Event()
+    calls = []
+
+    def fake_factory(task):
+        def caller(inputs, timeout=None):
+            calls.append(1)
+            called.set()
+            return []
+        return caller
+
+    monkeypatch.setattr(provider_adapter, "PRODUCTION_PROVIDER_FACTORY", fake_factory)
+    try:
+        response = {"answer": "第一次"}
+        out = server_chat_success(
+            tmp_path, memory_db,
+            provider_factory_getter=provider_adapter.get_production_provider_factory,
+            **_valid_context(message_id=201, response=response))
+        assert out is response
+        assert called.wait(3.0)
+
+        def raising_getter():
+            raise RuntimeError("provider config broken")
+
+        response2 = {"answer": "第二次"}
+        out2 = server_chat_success(
+            tmp_path, memory_db,
+            provider_factory_getter=raising_getter,
+            **_valid_context(message_id=202, response=response2))
+        assert out2 is response2
+
+        status = integration_status(
+            tmp_path, memory_db, provider_factory_getter=raising_getter)
+        assert status.enabled is False
+        assert status.reason == "provider_adapter_not_configured"
+
+        before = len(calls)
+        response3 = {"answer": "第三次"}
+        out3 = server_chat_success(
+            tmp_path, memory_db,
+            provider_factory_getter=lambda: "not-callable",
+            **_valid_context(message_id=203, response=response3))
+        assert out3 is response3
+        time.sleep(0.15)
+        assert len(calls) == before
     finally:
         close_server_integration(tmp_path, memory_db)
 

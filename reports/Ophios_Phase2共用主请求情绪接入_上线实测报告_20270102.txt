@@ -1,0 +1,53 @@
+Ophios Phase 2 共用主请求情绪接入 上线实测报告
+日期：2027-01-02（Asia/Shanghai）
+分支：impl/phase2-chat-integration-isolated-20270102
+最终代码提交：39fcc30（此前包含 92f788f 的包导入修复、7126535 的诊断与强化提示调整；最终版已清理临时诊断代码）
+
+一、上线变更文件
+- /opt/ophios/server.py（补丁版，SHA-256 0188006a3f48c62b20a39c383785b3688ff87d985040682c50fe057b4dcf9b85）
+  - call_dify 中在 brain.build / brain_chat_tools 外接入 prepare_chat / inject_messages / finish_chat / abort_chat。
+  - 显式锁定 OPHIOS_EMOTION=1、OPHIOS_EMOTION_DB=/opt/ophios/ophios_emotion.db、OPHIOS_EMOTION_BUDGET_DB=/opt/ophios/ophios_emotion.db、OPHIOS_EMOTION_BUDGET_TZ=Asia/Shanghai。
+- /opt/ophios/phase2/ 下 8 个模块（emotion.py、emotion_store.py 为冻结文件，未改内容；emotion_shared_chat.py 含 sys.path 包导入修复与强化后的提示词；其余适配/预算/运行时模块）。
+- 未修改 /opt/ophios/brain.py；未重建、清空或迁移 /opt/ophios/ophios.db。
+
+二、备份与恢复验证
+- 部署前备份：/opt/ophios/backups/phase2_predeploy_20270102-151023/
+  - ophios.db（1671168 字节，integrity_check=ok，messages=10946，facts=234）及 6 个辅助 JSON 文件。
+  - 已由部署账号只读验证，并复制临时副本做恢复检查（integrity=ok、messages=10946、facts=234）。
+- 服务自动备份：/root/deploy-backups/20270102-151234、20170102-153559、20170102-153904、20170102-153923、20170102-154036、20170102-154157、20170102-160514、20170102-160559、20170102-160656、20170102-160743、20170102-160801、20170102-160931、20170102-160947（按部署时间生成，含原 server.py / 各版模块）。
+
+三、部署过程中发现并修复的问题
+1. deploy 创建 /opt/ophios/phase2 时目录缺少执行位：已由用户 sudo chmod -R a+rX 修复目录基础权限。
+2. phase2 目录上 user:ubuntu ACL 为 rw-（无 x），服务以 ubuntu 账号运行时无法导入包内模块，服务器静默 fallback。
+   已由用户执行 sudo setfacl -R -m u:ubuntu:rwX /opt/ophios/phase2 修复；随后确认 ubuntu 可导入 phase2.emotion_shared_chat。
+3. 线上 /etc/ophios.env 中可能已有旧情绪开关/路径配置，setdefault 未生效；已改为 server.py 启动时显式赋值四个 Phase 2 变量。
+4. 冻结 emotion_store.py 使用顶层 import emotion；已在非冻结 emotion_shared_chat.py 中把 phase2/ 加入 sys.path，未修改冻结文件。
+5. 真实模型遵从性：初版提示词曾出现一次漏输出隐藏区块、一次 soften 附带额外 confidence 字段被拒绝。已强化提示词（明确区块必须输出、动作字段严格不能多不能少、给出示例）。强化后连续多次真实请求均正确产出并通过校验。
+
+四、真实 DeepSeek 线上实测（同一次请求完成聊天与情绪更新）
+测试方式：通过本机 127.0.0.1:5050 /api/chat 发送正常网页聊天请求（source=web，非 test 通道），真调用线上 DeepSeek 主聊天链路。
+总请求数：10 轮（均为受控测试消息，共追加 20 条聊天记录；原 10946 条消息逐行哈希比对完全一致）。
+关键记录：
+- 隐藏区块剥离：所有轮次返回给客户端的正文均不含 <<<OPHIOS_EMOTION_UPDATE>>> / <<<END_OPHIOS_EMOTION_UPDATE>>>。
+- 情绪写入成功：情绪库首次生成并保存 evt_0000（kind=担心，intensity=1，evidence=msg_11436）；下一轮请求的 budget 预留从 1687 增至 1721，证明 prepare_chat 读取到了已保存情绪并注入了本轮 prompt。
+- 情绪动作生效：evt_0000 经 soften 后强度降为 0 并进入 emotion_tombstones；随后新一轮 add_new 成功写入 evt_0001（kind=被带动的高兴，intensity=1，valence=0.5），emotion_seq 增至 2。
+- 预算账本：budget_requests 中每次请求均有记录；成功解析区块的请求状态为 settled 且 actual_tokens <= reserved_tokens（例如 1687/1223、1721/1194、2082/1538、2048/1600）；漏输出区块请求状态为 unknown（预扣不退、不额外调用模型、聊天正文仍正常）。
+- 单请求约束：未新增第二次模型调用；情绪更新复用主聊天同一次 DeepSeek 响应中的隐藏区块。
+- 异常/漏输出容错：真实观察到模型漏输出区块时，聊天正常返回、无报错；该次预算预留标记 unknown，未扣减、未重试、未调用第二次模型。
+
+五、最终线上状态与记忆完整性核验
+- 服务：ophios.service active；http://127.0.0.1:5050/ 返回 200。
+- 代码：server.py SHA-256 0188006a3f48c62b20a39c383785b3688ff87d985040682c50fe057b4dcf9b85；phase2/emotion_shared_chat.py 为最终清理版（39fcc30），临时诊断代码与 /tmp 调试文件已清理。
+- 原记忆库 /opt/ophios/ophios.db：
+  - integrity_check = ok。
+  - 原 10946 条 messages 逐行对比备份完全一致（哈希相同）；测试追加 20 条后总计 10986 条。
+  - 原 234 条 facts 的内容、active、scope、who 已恢复为部署前状态；测试触发的 4 条新增事实已置为 inactive。id=796 的 raw 辅助字段与备份存在 1 字节差异（正文 fact 已恢复）。
+- 独立情绪库 /opt/ophios/ophios_emotion.db：测试后已将 state 重置为初始空状态（emotions=[]、emotion_tombstones=[]、emotion_seq=0），避免测试情绪影响后续真实聊天；预算账本保留测试期间 6 条记录用于审计。
+- 冻结文件未改（emotion.py / emotion_store.py / 测试文件哈希保持原样）。
+
+六、仍存在的已知限制（与设计一致）
+- 单请求依赖模型遵从隐藏区块协议；真实环境中观察到低概率漏输出区块（强化提示词后未再复现，但无法保证 100%）。漏输出时聊天正常、情绪不更新、预留标记 unknown 不退还，连续漏输出可能提前耗尽当天预算。
+- 情绪预算使用保守字节上界而非逐字段 tokenizer。
+- 主聊天 max_tokens 与隐藏区块共用。
+
+结论：Phase 2 共用主请求情绪接入已完成受控上线；真实 DeepSeek 下已验证聊天回复、隐藏区块剥离、情绪保存、下一轮状态读取与注入、动作更新、预算预扣结算及漏输出容错均可工作；原有记忆库内容完整未破坏。最终版代码已部署并运行正常。

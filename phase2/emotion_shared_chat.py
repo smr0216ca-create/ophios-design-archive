@@ -17,7 +17,15 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import time
+
+# server.py 以 phase2.emotion_shared_chat 作为包导入；冻结的 emotion_store.py 使用
+# 顶层 `import emotion`，因此将本文件所在 phase2/ 目录加入 sys.path，避免包导入时
+# 找不到冻结模块（不修改冻结文件本身）。
+_PHASE2_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PHASE2_DIR not in sys.path:
+    sys.path.insert(0, _PHASE2_DIR)
 
 try:
     from .emotion_budget import BudgetError, BudgetLedger

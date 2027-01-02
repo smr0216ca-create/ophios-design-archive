@@ -37,7 +37,11 @@ def apply_patch(text):
         'from urllib.parse import urlparse, parse_qs\n\n'
         'sys.stdout.reconfigure(encoding="utf-8", errors="replace")\n',
         'from urllib.parse import urlparse, parse_qs\n\n'
-        '# --- Ophios Phase 2 emotion integration (shared request, default disabled) ---\n'
+        '# --- Ophios Phase 2 emotion integration (shared request) ---\n'
+        'os.environ.setdefault("OPHIOS_EMOTION", "1")\n'
+        'os.environ.setdefault("OPHIOS_EMOTION_DB", "/opt/ophios/ophios_emotion.db")\n'
+        'os.environ.setdefault("OPHIOS_EMOTION_BUDGET_DB", "/opt/ophios/ophios_emotion.db")\n'
+        'os.environ.setdefault("OPHIOS_EMOTION_BUDGET_TZ", "Asia/Shanghai")\n'
         'try:\n'
         '    from phase2.emotion_shared_chat import (\n'
         '        prepare_chat as _emotion_prepare_chat,\n'

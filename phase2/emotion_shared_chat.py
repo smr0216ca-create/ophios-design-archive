@@ -41,7 +41,6 @@ import emotion_store
 
 EMOTION_BLOCK_START = "<<<OPHIOS_EMOTION_UPDATE>>>"
 EMOTION_BLOCK_END = "<<<END_OPHIOS_EMOTION_UPDATE>>>"
-MAX_EMOTION_OUTPUT_TOKENS = 512
 PROTOCOL_OVERHEAD_TOKENS = 128
 LAST_STATUS = {}
 
@@ -132,7 +131,7 @@ def _read_emotions_view(db_path):
 
 
 def prepare_chat(root, memory_db_path, *, raw_q=None, query=None, tag="main",
-                 message_id=None, is_test=False, env=None, report=None):
+                 message_id=None, is_test=False, max_tokens=None, env=None, report=None):
     """请求前调用；返回上下文或 None。任何异常都不影响主聊天。"""
     try:
         env = os.environ if env is None else env
@@ -147,6 +146,12 @@ def prepare_chat(root, memory_db_path, *, raw_q=None, query=None, tag="main",
             return None
         if type(message_id) is not int or message_id <= 0:
             _log(report, "skipped_message_id")
+            return None
+        # 必须拿到主聊天本次请求的真实输出上限：情绪区块与聊天正文共用同一
+        # max_tokens，因此预留“整个输出上限”即可严格覆盖情绪区块输出 Token，
+        # 保证结算永不超过预扣（不会在请求完成后才突破当日预算）。
+        if type(max_tokens) is not int or max_tokens <= 0:
+            _log(report, "invalid_max_tokens")
             return None
         root = os.path.abspath(root)
         memory_db_path = os.path.abspath(memory_db_path)
@@ -171,8 +176,7 @@ def prepare_chat(root, memory_db_path, *, raw_q=None, query=None, tag="main",
             return None
         prompt = build_emotion_prompt(emotions)
         input_upper = _token_upper_bound_text(prompt)
-        reserve_amount = (input_upper + MAX_EMOTION_OUTPUT_TOKENS
-                          + PROTOCOL_OVERHEAD_TOKENS)
+        reserve_amount = input_upper + max_tokens + PROTOCOL_OVERHEAD_TOKENS
         try:
             ledger = BudgetLedger(budget_db, daily_limit=DEFAULT_DAILY_TOKEN_LIMIT)
             day_key = budget_day_key(timezone_name)
@@ -195,6 +199,7 @@ def prepare_chat(root, memory_db_path, *, raw_q=None, query=None, tag="main",
             "message_id": message_id,
             "prompt": prompt,
             "input_upper": input_upper,
+            "max_tokens": max_tokens,
             "reserved": reserve_amount,
         }
     except Exception:
@@ -280,8 +285,16 @@ def finish_chat(root, memory_db_path, ctx, raw, *, report=None):
         try:
             ledger = BudgetLedger(
                 ctx["budget_db"], daily_limit=DEFAULT_DAILY_TOKEN_LIMIT)
-            actual = (int(ctx["input_upper"])
-                      + _token_upper_bound_text(block_text))
+            # 隐藏区块只是本次输出的一部分，其真实 Token 不可能超过主聊天
+            # 本次 max_tokens；与字节上界取较小值仍是严格上界，且 <= 预扣额度。
+            block_upper = min(
+                _token_upper_bound_text(block_text),
+                int(ctx["max_tokens"]),
+            )
+            actual = int(ctx["input_upper"]) + block_upper
+            if actual > int(ctx["reserved"]):
+                # 理论上不可达；若出现说明预扣口径被破坏，按 unknown 保持预扣并拒绝结算。
+                raise BudgetError("budget_reservation_invariant_violated")
             settled = ledger.settle(ctx["reservation_id"], actual)
         except Exception:
             _abort_reservation(ctx)

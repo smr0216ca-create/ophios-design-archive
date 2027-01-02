@@ -46,7 +46,7 @@ def test_default_disabled_creates_nothing_and_never_injects(tmp_path):
     report = {}
     ctx = shared.prepare_chat(
         tmp_path, memory_db, query="hi", tag="main", message_id=1,
-        env={"OPHIOS_EMOTION": "0"}, report=report)
+        max_tokens=500, env={"OPHIOS_EMOTION": "0"}, report=report)
     assert ctx is None
     assert report["status"] == "disabled_by_flag"
     assert not (tmp_path / "ophios_emotion.db").exists()
@@ -65,7 +65,7 @@ def test_shared_request_injects_current_state_and_persists_actions(tmp_path):
     report = {}
     ctx = shared.prepare_chat(
         tmp_path, memory_db, query="今天有点累", tag="main",
-        message_id=101, env=env, report=report)
+        message_id=101, max_tokens=500, env=env, report=report)
     assert ctx is not None and report["status"] == "prepared"
     assert report["reserved"] > 0
     assert "当前没有明显活跃情绪" in ctx["prompt"]
@@ -124,7 +124,7 @@ def test_shared_request_injects_current_state_and_persists_actions(tmp_path):
     report3 = {}
     ctx2 = shared.prepare_chat(
         tmp_path, memory_db, query="还在吗", tag="main",
-        message_id=102, env=env, report=report3)
+        message_id=102, max_tokens=500, env=env, report=report3)
     assert ctx2 is not None
     assert "当前没有明显活跃情绪" not in ctx2["prompt"]
     assert "kind=疲惫" in ctx2["prompt"]
@@ -159,7 +159,7 @@ def test_budget_exhaustion_skips_emotion_without_blocking_chat(tmp_path):
     report = {}
     ctx = shared.prepare_chat(
         tmp_path, memory_db, query="hi", tag="main", message_id=1,
-        env=env, report=report)
+        max_tokens=500, env=env, report=report)
     assert ctx is None
     assert report["status"] == "budget_rejected"
     assert report["reason"] == "budget_exhausted"
@@ -181,7 +181,7 @@ def test_missing_or_malformed_block_marks_unknown_and_never_retries(tmp_path):
     # 1) 没输出隐藏区块：原样保留正文，预留保持 unknown（不退款、不重试）
     report = {}
     ctx = shared.prepare_chat(tmp_path, memory_db, query="hi", tag="main",
-                              message_id=11, env=env, report=report)
+                              message_id=11, max_tokens=500, env=env, report=report)
     raw = "正常回复，没有区块"
     out = shared.finish_chat(tmp_path, memory_db, ctx, raw, report=report)
     assert out == raw
@@ -198,7 +198,7 @@ def test_missing_or_malformed_block_marks_unknown_and_never_retries(tmp_path):
     # 2) 区块 JSON 损坏：剥离区块保留回复正文，预留 unknown，不写情绪
     report2 = {}
     ctx2 = shared.prepare_chat(tmp_path, memory_db, query="hi2", tag="main",
-                               message_id=12, env=env, report=report2)
+                               message_id=12, max_tokens=500, env=env, report=report2)
     raw2 = ("正常回复\n" + shared.EMOTION_BLOCK_START
             + "{not json" + shared.EMOTION_BLOCK_END)
     out2 = shared.finish_chat(tmp_path, memory_db, ctx2, raw2, report=report2)
@@ -215,7 +215,7 @@ def test_missing_or_malformed_block_marks_unknown_and_never_retries(tmp_path):
     # 3) 有开始标记无结束标记：不把内部区块泄露给用户
     report3 = {}
     ctx3 = shared.prepare_chat(tmp_path, memory_db, query="hi3", tag="main",
-                               message_id=13, env=env, report=report3)
+                               message_id=13, max_tokens=500, env=env, report=report3)
     raw3 = "回复正文\n" + shared.EMOTION_BLOCK_START + '{"actions":[]}'
     out3 = shared.finish_chat(tmp_path, memory_db, ctx3, raw3, report=report3)
     assert out3 == "回复正文"
@@ -230,13 +230,13 @@ def test_isolation_and_missing_timezone_fail_closed(tmp_path):
     env["OPHIOS_EMOTION_DB"] = str(memory_db)
     report = {}
     assert shared.prepare_chat(tmp_path, memory_db, query="hi", tag="main",
-                               message_id=1, env=env, report=report) is None
+                               message_id=1, max_tokens=500, env=env, report=report) is None
     assert report["status"] == "emotion_db_not_isolated"
     env2 = _env(tmp_path)
     env2.pop("OPHIOS_EMOTION_BUDGET_TZ")
     report2 = {}
     assert shared.prepare_chat(tmp_path, memory_db, query="hi", tag="main",
-                               message_id=1, env=env2, report=report2) is None
+                               message_id=1, max_tokens=500, env=env2, report=report2) is None
     assert report2["status"] == "budget_timezone_not_configured"
     assert hashlib.sha256(memory_db.read_bytes()).hexdigest() == before
 
@@ -252,7 +252,8 @@ def test_internal_prompts_and_test_channel_skip_shared_emotion(tmp_path):
     ]:
         report = {}
         assert shared.prepare_chat(
-            tmp_path, memory_db, query="x", env=env, report=report, **kwargs) is None
+            tmp_path, memory_db, query="x", max_tokens=500,
+            env=env, report=report, **kwargs) is None
         assert report["status"] == expected
 
 
@@ -262,7 +263,7 @@ def test_abort_releases_no_refund_and_does_not_raise(tmp_path):
     env = _env(tmp_path)
     day = budget_day_key(env["OPHIOS_EMOTION_BUDGET_TZ"])
     ctx = shared.prepare_chat(tmp_path, memory_db, query="hi", tag="main",
-                              message_id=1, env=env)
+                              message_id=1, max_tokens=500, env=env)
     shared.abort_chat(tmp_path, memory_db, ctx)
     ledger = BudgetLedger(env["OPHIOS_EMOTION_BUDGET_DB"])
     assert ledger.used_tokens(day) == ctx["reserved"]
@@ -274,7 +275,7 @@ def test_apply_failure_does_not_change_visible_reply(tmp_path, monkeypatch):
     memory_db.write_bytes(b"memory")
     env = _env(tmp_path)
     ctx = shared.prepare_chat(tmp_path, memory_db, query="hi", tag="main",
-                              message_id=1, env=env)
+                              message_id=1, max_tokens=500, env=env)
     import emotion
     monkeypatch.setattr(emotion, "update_emotions",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db fail")))
@@ -292,3 +293,51 @@ def test_apply_failure_does_not_change_visible_reply(tmp_path, monkeypatch):
     finally:
         con.close()
     assert st == ("settled",)
+
+
+def test_budget_reservation_uses_main_max_tokens_and_can_never_be_exceeded(tmp_path):
+    """预扣覆盖整个主输出上限；情绪区块再长，结算也不会超过预扣或突破每日上限。"""
+    memory_db = tmp_path / "ophios.db"
+    memory_db.write_bytes(b"memory")
+    env = _env(tmp_path)
+    ctx = shared.prepare_chat(
+        tmp_path, memory_db, query="hi", tag="main", message_id=77,
+        max_tokens=50, env=env)
+    assert ctx is not None
+    assert ctx["max_tokens"] == 50
+    assert ctx["reserved"] == ctx["input_upper"] + 50 + shared.PROTOCOL_OVERHEAD_TOKENS
+    # 构造超长隐藏区块：字节上界远超过主 max_tokens。
+    actions = [{"op": "add_new", "kind": "情绪" * 8, "valence": 0.1,
+                "confidence": 0.5, "cause": "原因" * 80} for _ in range(20)]
+    raw = "回复正文\n" + _block(actions)
+    report = {}
+    out = shared.finish_chat(tmp_path, memory_db, ctx, raw, report=report)
+    assert out == "回复正文"
+    assert report["status"] == "applied"
+    assert report["settled"] <= ctx["reserved"]
+    # 情绪输出按主 max_tokens 封顶，不会因模型输出更长区块而突破预扣。
+    assert report["settled"] == ctx["input_upper"] + 50
+    ledger = BudgetLedger(env["OPHIOS_EMOTION_BUDGET_DB"])
+    day = budget_day_key(env["OPHIOS_EMOTION_BUDGET_TZ"])
+    assert ledger.used_tokens(day) == report["settled"]
+    con = sqlite3.connect(env["OPHIOS_EMOTION_BUDGET_DB"])
+    try:
+        blocked = con.execute(
+            "SELECT COALESCE(MAX(blocked),0) FROM budget_days WHERE day_key=?",
+            (day,)).fetchone()[0]
+    finally:
+        con.close()
+    assert blocked == 0
+
+
+def test_invalid_max_tokens_fails_closed_before_reservation(tmp_path):
+    memory_db = tmp_path / "ophios.db"
+    memory_db.write_bytes(b"memory")
+    env = _env(tmp_path)
+    for bad in (None, 0, -1, True, "500"):
+        report = {}
+        assert shared.prepare_chat(
+            tmp_path, memory_db, query="hi", tag="main",
+            message_id=1, max_tokens=bad, env=env, report=report) is None
+        assert report["status"] == "invalid_max_tokens"
+    assert not (tmp_path / "ophios_emotion.db").exists()

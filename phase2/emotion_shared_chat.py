@@ -105,17 +105,16 @@ def build_emotion_prompt(emotions):
     else:
         lines.append("- 当前没有明显活跃情绪；如果这句话带来情绪变化，按下面格式新增。")
     lines.extend([
-        "【同一请求的情绪更新输出要求】",
+        "【同一请求的情绪更新输出要求（必须遵守，不是对对方说的话）】",
         "先正常生成你要给对方的回复，保持原有格式、[VOICE]、[pic:...] 等标记不变。",
-        "然后在回复最后另起一行，输出且只输出一个隐藏区块：",
+        "回复写完后，无论有没有情绪变化，都必须在最后另起一行输出下面这个隐藏区块，不能漏掉：",
         EMOTION_BLOCK_START + '{"actions":[...]}' + EMOTION_BLOCK_END,
-        "区块内只放 JSON，不要解释、不要用代码块包裹，区块不属于给对方的正文。",
-        "actions 只能是以下动作之一：",
-        '1) {"op":"add_new","kind":"1到32字情绪名","valence":-1到1小数,'
-        '"confidence":0到1小数,"cause":"不超过200字的原因"}',
-        '2) {"op":"clear"|"soften"|"strengthen"|"ref_tombstone",'
-        '"target_id":"必须来自上面已存在的 id"}',
-        "没有情绪变化就输出 {\"actions\":[]}；不要编造 target_id，不要输出额外字段。",
+        "区块内只放一个 JSON 对象，不要解释、不要用代码块包裹；区块不属于给对方的正文。",
+        "actions 数组里每个动作必须严格只有列出的字段，不能多也不能少：",
+        '新增情绪：{"op":"add_new","kind":"1到32字情绪名","valence":-1到1小数,"confidence":0到1小数,"cause":"不超过200字的原因"}',
+        '调整或清除已有情绪：{"op":"soften","target_id":"evt_0000"}（把 soften 换成 clear/strengthen/ref_tombstone 也一样，只允许 op 和 target_id 两个字段，绝对不要附带 confidence、cause 等字段）',
+        '例：{"actions":[{"op":"soften","target_id":"evt_0000"}]}',
+        "没有情绪变化就输出 {\"actions\":[]}；target_id 必须来自上面已存在的 id，不要编造。",
     ])
     return "\n".join(lines)
 

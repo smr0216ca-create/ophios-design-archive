@@ -94,6 +94,21 @@ def test_requires_provider_adapter_before_enabling(tmp_path):
     bridge.close()
 
 
+def test_provider_ready_env_cannot_enable_placeholder_worker(tmp_path):
+    memory_db = tmp_path / "ophios.db"
+    memory_db.write_bytes(b"memory")
+    env = _base_env(tmp_path)
+    env["OPHIOS_EMOTION_PROVIDER_READY"] = "1"
+    bridge = EmotionServerIntegration(tmp_path, memory_db, env=env)
+    assert bridge.enabled is False
+    assert bridge.reason == "provider_adapter_not_configured"
+    assert bridge.runtime is None
+    assert not (tmp_path / "ophios_emotion.db").exists()
+    response = {"answer": "原响应"}
+    assert bridge.on_chat_success(**_valid_context(response=response)) is response
+    bridge.close()
+
+
 def test_enabled_with_fake_provider_enqueues_without_touching_memory_db(tmp_path):
     memory_db = tmp_path / "ophios.db"
     con = sqlite3.connect(memory_db)

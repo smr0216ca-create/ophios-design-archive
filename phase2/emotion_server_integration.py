@@ -6,17 +6,16 @@
 - 默认 OPHIOS_EMOTION!=1 时不创建运行时、不创建情绪数据库；
 - 情绪数据库必须与记忆数据库不是同一路径/同一 inode，重建/迁移/清空不在本模块职责内；
 - 入队只在调用方确认用户消息与 AI 消息均已落库后发生；所有异常回退为主聊天原响应；
-- 真实供应商适配器必须显式注入并标记 ready，否则保持 fail-closed，不产生预算扣减。
+- 真实供应商适配器必须由代码显式注入；任何环境变量都不能把占位 worker 当成可用供应商；
 """
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
-import sys
 import threading
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Optional
 
 try:
     from .emotion_chat_adapter import enqueue_after_successful_chat
@@ -24,7 +23,6 @@ try:
         EmotionRuntime,
         RuntimeConfig,
         process_task_with_phase2,
-        make_budgeted_model_caller,
     )
 except ImportError:
     from emotion_chat_adapter import enqueue_after_successful_chat
@@ -32,7 +30,6 @@ except ImportError:
         EmotionRuntime,
         RuntimeConfig,
         process_task_with_phase2,
-        make_budgeted_model_caller,
     )
 
 DEFAULT_DAILY_TOKEN_LIMIT = 50_000
@@ -89,42 +86,6 @@ def init_emotion_db(db_path):
         con.close()
 
 
-def build_default_model_caller_factory(root, config):
-    """占位供应商工厂：复用已审核的 BudgetedModelCaller + fail-closed worker。
-
-    该工厂只有在显式设置 OPHIOS_EMOTION_PROVIDER_READY=1 时才会被接入；
-    否则整个运行时保持未启动，避免占位 worker 消耗预算或写情绪状态。
-    """
-    phase2_dir = os.path.dirname(os.path.abspath(__file__))
-    worker = os.path.join(phase2_dir, "emotion_model_worker.py")
-    ledger_path = config.budget_db_path or config.db_path
-    command = [sys.executable, worker]
-
-    def factory(task):
-        def request_builder(inputs):
-            return {
-                "emotions": inputs.get("emotions", []),
-                "tombstones": inputs.get("tombstones", []),
-                "current_message": task.get("current_message", ""),
-                "finite_context": task.get("finite_context", []),
-                "raw_source": task.get("raw_source", ""),
-            }
-
-        return make_budgeted_model_caller(
-            ledger_path=ledger_path,
-            timezone_name=config.budget_timezone,
-            request_builder=request_builder,
-            token_counter=conservative_token_upper_bound,
-            child_command=command,
-            daily_limit=DEFAULT_DAILY_TOKEN_LIMIT,
-            max_output_tokens=config.max_output_tokens,
-            protocol_overhead_tokens=config.protocol_overhead_tokens,
-            timeout=config.hard_timeout_sec,
-        )
-
-    return factory
-
-
 @dataclass(frozen=True)
 class IntegrationStatus:
     enabled: bool
@@ -168,21 +129,13 @@ class EmotionServerIntegration:
         if _same_database(budget_db_path, self.memory_db_path):
             self.reason = "budget_db_not_isolated"
             return
+        # 只有调用方显式注入的真实供应商适配器工厂才允许启动。
+        # 环境变量（包括 OPHIOS_EMOTION_PROVIDER_READY）不能启用占位 worker。
+        if not callable(self.model_caller_factory):
+            self.reason = "provider_adapter_not_configured"
+            return
         self.db_path = db_path
         self.budget_db_path = budget_db_path
-        factory = self.model_caller_factory
-        if factory is None:
-            if not _env_flag(self.env, "OPHIOS_EMOTION_PROVIDER_READY"):
-                self.reason = "provider_adapter_not_configured"
-                return
-            config_for_factory = RuntimeConfig(
-                enabled=True,
-                db_path=db_path,
-                budget_db_path=budget_db_path,
-                budget_timezone=timezone_name,
-            )
-            factory = build_default_model_caller_factory(self.root, config_for_factory)
-            self.model_caller_factory = factory
         try:
             init_emotion_db(db_path)
         except Exception:

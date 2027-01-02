@@ -1,0 +1,45 @@
+Ophios Phase 2 供应商门禁修正说明
+日期：2027-01-02
+基线提交：c010a8e6740c8bad9d05f9aaece288424be24cb5
+性质：只修正供应商开关门禁，不重写既有接入代码；未部署、未重启、未访问线上数据库
+
+一、修正的问题
+原 emotion_server_integration.py 在 OPHIOS_EMOTION_PROVIDER_READY=1 时会构造默认
+model_caller_factory，指向固定返回 provider_not_configured 的占位 emotion_model_worker.py。
+这会让运行时启动，但模型调用必定失败，并可能在失败前产生预算预留/unknown 记录，与
+“真实供应商未配置时 fail-closed”相冲突。
+
+二、修正内容
+1) 删除默认占位供应商工厂路径，不再从环境变量构造任何占位 model_caller_factory。
+2) 无论 OPHIOS_EMOTION_PROVIDER_READY 或任何其他环境变量为何值，只要调用方没有通过代码
+   显式注入可调用的真实供应商 adapter factory，运行时保持关闭：
+   enabled=False，reason=provider_adapter_not_configured。
+3) 该门禁在 init_emotion_db 之前执行：供应商未配置时不会创建情绪数据库、不会启动
+   worker、不会写入预算账本、不会消耗每日 50,000 Token 额度。
+4) 只有代码显式注入 model_caller_factory（真实 provider adapter）时才允许初始化独立
+   情绪库和启动运行时；真实供应商实现、Tokenizer/usage 口径与安全配置仍需另行完成与验证。
+5) 保留既有默认关闭、独立 ophios_emotion.db、与 ophios.db 路径/inode 隔离、异常不影响
+   主聊天、50,000 日上限等设计，未改动补丁锚点与 server.py 接入位置。
+
+三、修改文件
+- phase2/emotion_server_integration.py：移除 OPHIOS_EMOTION_PROVIDER_READY 绕过与占位工厂；
+  增加显式 callable provider 门禁。
+- phase2/tests/test_server_emotion_integration.py：新增
+  test_provider_ready_env_cannot_enable_placeholder_worker，验证设置该环境变量后仍关闭、
+  不创建情绪数据库、不启动运行时且原响应不变。
+- 四个冻结文件未修改；main 未修改；未修改 apply_server_emotion_patch.py。
+
+四、本地验证
+1) 接入胶水测试：11 passed。
+2) 完整隔离测试：226 passed, 5 skipped（约 64.60 秒）。
+3) 对线上 server.py 基线副本重新应用补丁并 py_compile 通过：
+   input SHA-256  fb4d6495b904fbd8ec77acd002e6903d8fbe2397dd5a80ed93bb249a67640dde
+   output SHA-256 5f4f5d0bc9321fa4f8a6a333510b724f44873313177483eca8c87f8870360767
+   output 行数 9532（与修正前一致，说明只改供应商门禁，不改接入点）。
+4) 本报告不把隔离测试表述为生产验证；本次未部署、未重启、未访问线上数据库。
+
+五、仍未解决
+- 真实供应商适配器尚未实现/配置/验证；当前即使 OPHIOS_EMOTION=1，缺少显式注入的
+  adapter factory 时也保持关闭，不会启用占位 worker。
+- 真实 Tokenizer/usage 口径与 50,000 硬上限实测、预算时区确认仍未完成。
+- 线上记忆资产的完整备份与恢复演练仍由有权限账号执行，未完成前不部署。

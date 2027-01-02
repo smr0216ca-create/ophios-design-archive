@@ -82,6 +82,17 @@ def init_emotion_db(db_path):
             "CREATE TABLE IF NOT EXISTS state("
             "k TEXT PRIMARY KEY, v TEXT)"
         )
+        # 独立情绪库首次创建时补齐冻结存储要求的初始三 key；只 INSERT OR IGNORE，
+        # 不覆盖任何已有情绪状态，也不触碰记忆库。
+        con.execute(
+            "INSERT OR IGNORE INTO state(k, v) VALUES('emotions', '[]')"
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO state(k, v) VALUES('emotion_tombstones', '[]')"
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO state(k, v) VALUES('emotion_seq', '0')"
+        )
     finally:
         con.close()
 
@@ -96,12 +107,13 @@ class IntegrationStatus:
 
 class EmotionServerIntegration:
     def __init__(self, root, memory_db_path, *, env=None, logger=None,
-                 model_caller_factory=None):
+                 model_caller_factory=None, provider_factory_builder=None):
         self.root = os.path.abspath(root)
         self.memory_db_path = os.path.abspath(memory_db_path)
         self.env = dict(os.environ if env is None else env)
         self.logger = logger or (lambda event, reason=None: None)
         self.model_caller_factory = model_caller_factory
+        self.provider_factory_builder = provider_factory_builder
         self.runtime = None
         self.enabled = False
         self.reason = None
@@ -129,18 +141,6 @@ class EmotionServerIntegration:
         if _same_database(budget_db_path, self.memory_db_path):
             self.reason = "budget_db_not_isolated"
             return
-        # 只有调用方显式注入的真实供应商适配器工厂才允许启动。
-        # 环境变量（包括 OPHIOS_EMOTION_PROVIDER_READY）不能启用占位 worker。
-        if not callable(self.model_caller_factory):
-            self.reason = "provider_adapter_not_configured"
-            return
-        self.db_path = db_path
-        self.budget_db_path = budget_db_path
-        try:
-            init_emotion_db(db_path)
-        except Exception:
-            self.reason = "emotion_db_init_failed"
-            return
         cfg = RuntimeConfig(
             enabled=True,
             db_path=db_path,
@@ -154,6 +154,25 @@ class EmotionServerIntegration:
             max_output_tokens=1024,
             protocol_overhead_tokens=128,
         )
+        # 只有调用方显式注入的真实供应商适配器才允许启动。
+        # 环境变量（包括 OPHIOS_EMOTION_PROVIDER_READY）不能启用占位 worker。
+        if not callable(self.model_caller_factory) and callable(self.provider_factory_builder):
+            try:
+                built = self.provider_factory_builder(cfg)
+                if callable(built):
+                    self.model_caller_factory = built
+            except Exception:
+                self.model_caller_factory = None
+        if not callable(self.model_caller_factory):
+            self.reason = "provider_adapter_not_configured"
+            return
+        self.db_path = db_path
+        self.budget_db_path = budget_db_path
+        try:
+            init_emotion_db(db_path)
+        except Exception:
+            self.reason = "emotion_db_init_failed"
+            return
         try:
             self.runtime = EmotionRuntime(cfg, self._process_task, self._log_event)
             self.runtime.start()
@@ -231,24 +250,27 @@ def _resolve_provider_factory(provider_factory_getter):
         return None
 
 
-def _get_bridge(root, memory_db_path, logger=None, model_caller_factory=None):
+def _get_bridge(root, memory_db_path, logger=None, model_caller_factory=None,
+                provider_factory_builder=None):
     key = (os.path.realpath(root), os.path.realpath(memory_db_path))
     with _BRIDGES_LOCK:
         bridge = _BRIDGES.get(key)
-        if bridge is not None and not callable(model_caller_factory):
+        injectable = callable(model_caller_factory) or callable(provider_factory_builder)
+        if bridge is not None and not injectable:
             # fail-closed: getter 异常/不可调用时不能继续沿用旧的启用缓存。
             if bridge.enabled:
                 bridge.close()
                 bridge = None
         if bridge is not None and (not bridge.enabled
                                    and bridge.reason == "provider_adapter_not_configured"
-                                   and callable(model_caller_factory)):
+                                   and injectable):
             bridge.close()
             bridge = None
         if bridge is None:
             bridge = EmotionServerIntegration(
                 root, memory_db_path, logger=logger,
-                model_caller_factory=model_caller_factory)
+                model_caller_factory=model_caller_factory,
+                provider_factory_builder=provider_factory_builder)
             _BRIDGES[key] = bridge
         return bridge
 
@@ -259,7 +281,7 @@ def server_chat_success(root, memory_db_path, *, response=None, logger=None,
     try:
         factory = _resolve_provider_factory(provider_factory_getter)
         bridge = _get_bridge(root, memory_db_path, logger=logger,
-                             model_caller_factory=factory)
+                             provider_factory_builder=factory)
         return bridge.on_chat_success(response=response, **kwargs)
     except Exception:
         return response
@@ -279,5 +301,5 @@ def close_server_integration(root, memory_db_path):
 def integration_status(root, memory_db_path, logger=None, provider_factory_getter=None):
     factory = _resolve_provider_factory(provider_factory_getter)
     bridge = _get_bridge(root, memory_db_path, logger=logger,
-                         model_caller_factory=factory)
+                         provider_factory_builder=factory)
     return bridge.status()

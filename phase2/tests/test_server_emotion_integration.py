@@ -104,7 +104,7 @@ def test_default_production_provider_getter_is_fail_closed(tmp_path):
     memory_db.write_bytes(b"memory")
     env = _base_env(tmp_path)
     env.pop("OPHIOS_EMOTION_PROVIDER_READY", None)
-    # 通过正式入口的 getter 路径验证：没有真实 adapter 时保持关闭且不建库。
+    # 独立 provider adapter 未注册时，正式旧入口保持关闭且不建库。
     old = {k: os.environ.get(k) for k in env}
     try:
         os.environ.update(env)
@@ -132,15 +132,18 @@ def test_production_entry_getter_passes_real_injected_provider_factory(tmp_path,
         monkeypatch.setenv(k, v)
     called = threading.Event()
 
-    def fake_factory(task):
-        def caller(inputs, timeout=None):
-            called.set()
-            return []
-        return caller
+    def fake_builder(config):
+        assert config.db_path == str(tmp_path / "ophios_emotion.db")
+        def fake_factory(task):
+            def caller(inputs, timeout=None):
+                called.set()
+                return []
+            return caller
+        return fake_factory
 
-    # 通过唯一显式代码注入位注册真实 adapter 工厂（不是环境变量）。
-    monkeypatch.setattr(provider_adapter, "PRODUCTION_PROVIDER_FACTORY", fake_factory)
-    assert provider_adapter.get_production_provider_factory() is fake_factory
+    # 通过唯一显式代码注入位注册真实 adapter 构建器（不是环境变量）。
+    monkeypatch.setattr(provider_adapter, "PRODUCTION_PROVIDER_FACTORY", fake_builder)
+    assert provider_adapter.get_production_provider_factory() is fake_builder
     try:
         response = {"answer": "我在"}
         out = server_chat_success(
@@ -163,14 +166,16 @@ def test_cached_enabled_bridge_closes_when_provider_getter_fails_or_noncallable(
     called = threading.Event()
     calls = []
 
-    def fake_factory(task):
-        def caller(inputs, timeout=None):
-            calls.append(1)
-            called.set()
-            return []
-        return caller
+    def fake_builder(config):
+        def fake_factory(task):
+            def caller(inputs, timeout=None):
+                calls.append(1)
+                called.set()
+                return []
+            return caller
+        return fake_factory
 
-    monkeypatch.setattr(provider_adapter, "PRODUCTION_PROVIDER_FACTORY", fake_factory)
+    monkeypatch.setattr(provider_adapter, "PRODUCTION_PROVIDER_FACTORY", fake_builder)
     try:
         response = {"answer": "第一次"}
         out = server_chat_success(
@@ -304,43 +309,28 @@ def test_server_entry_swallows_errors_and_returns_original(tmp_path):
     assert out is response
 
 
+
 def test_token_upper_bound_is_conservative_positive():
     assert conservative_token_upper_bound({"a": "你好"}) >= len("你好".encode("utf-8"))
 
 
-def test_patch_script_applies_all_anchors_and_refuses_wrong_sha(tmp_path):
+def test_patch_script_applies_shared_request_hooks_and_refuses_wrong_sha(tmp_path):
     skeleton = (
         'from urllib.parse import urlparse, parse_qs\n\n'
         'sys.stdout.reconfigure(encoding="utf-8", errors="replace")\n'
-        '        think_flag = bool(body.get("think"))\n'
-        '        chat_src = str(body.get("source") or "web").strip().lower()\n'
-        '            if direct_hit:\n'
-        '                if not is_test:\n'
-        '                    if answer:\n'
-        '                        save_msg("ai", answer)\n'
-        '                    for p in pics_direct:\n'
-        '                        save_msg("ai", "", image=p)\n'
-        '                self._json({"answer": answer, "conversation_id": "",\n'
-        '                            "image": img_path, "pics": pics_direct, "seen": ""})\n'
-        '                return\n'
-        '            if not is_test:\n'
-        '                for line in [x.strip() for x in answer.split("\\n") if x.strip()]:\n'
-        '                    save_msg("ai", line, source=chat_src)\n'
-        '                for p in pics:\n'
-        '                    save_msg("ai", "", image=p, source=chat_src)\n\n'
-        '            if not is_test:\n'
-        '                maybe_extract()\n'
-        '    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()\n'
+        '    _msgs = brain.build(hist, now_block(query), query, extra, sysex)\n'
+        '    raw = brain_chat_tools(_msgs, tools=_toolset,\n'
+        '                           max_tokens=mt, think=think, temperature=g["temp"], top_p=g["top_p"],\n'
+        '                           frequency_penalty=g["freq"], presence_penalty=g["pres"], tag=tag)\n'
     )
     patched = patcher.apply_patch(skeleton)
-    assert patched.count("_emotion_server_chat_success(") == 3  # import + 2 call sites
-    assert patched.count('provider_factory_getter=_emotion_provider_factory') == 2
-    assert 'from phase2.emotion_provider_adapter import' in patched
-    assert 'get_production_provider_factory as _emotion_provider_factory' in patched
-    assert patched.count('raw_source=raw_chat_source') == 2
-    assert 'assistant_message_saved=direct_ai_saved' in patched
-    assert 'assistant_message_saved=normal_ai_saved' in patched
-    assert '_emotion_server_close(ROOT, DB_PATH)' in patched
+    assert patched.count("from phase2.emotion_shared_chat import") == 1
+    assert patched.count("_emotion_prepare_chat(") == 2  # def/fallback + call
+    assert patched.count("_emotion_inject_messages(_msgs, _emotion_ctx)") == 1
+    assert patched.count("_emotion_finish_chat(ROOT, DB_PATH, _emotion_ctx, raw)") == 1
+    assert patched.count("_emotion_abort_chat(ROOT, DB_PATH, _emotion_ctx)") == 1
+    assert patched.count("provider_factory_getter") == 0
+    assert patched.count("brain_chat_tools(") == 1
     # 错误指纹必须拒绝（实际运行路径使用文件 SHA 校验）
     bad = tmp_path / "bad_server.py"
     bad.write_text("pass\n", encoding="utf-8")

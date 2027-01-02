@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""把 Phase 2 情绪接入点应用到当前线上 server.py 的受控补丁脚本。
+"""把 Phase 2 共用主聊天请求的情绪接入点应用到线上 server.py 的受控补丁脚本。
 
 只读取输入文件并写出到新路径，绝不原地修改 /opt/ophios/server.py；
-运行前校验输入 SHA-256 必须等于已审查的线上指纹。
+运行前校验输入 SHA-256 必须等于已审查的线上指纹。不修改原有记忆数据库，
+不新增第二次模型请求，仅在同一次 brain_chat_tools 请求前注入情绪状态、
+请求后剥离并保存结构化情绪结果。
 """
 from __future__ import annotations
 
@@ -10,7 +12,6 @@ import argparse
 import hashlib
 import os
 import py_compile
-import sys
 
 EXPECTED_SHA256 = "fb4d6495b904fbd8ec77acd002e6903d8fbe2397dd5a80ed93bb249a67640dde"
 
@@ -36,134 +37,51 @@ def apply_patch(text):
         'from urllib.parse import urlparse, parse_qs\n\n'
         'sys.stdout.reconfigure(encoding="utf-8", errors="replace")\n',
         'from urllib.parse import urlparse, parse_qs\n\n'
-        '# --- Ophios Phase 2 emotion integration (default disabled) ---\n'
+        '# --- Ophios Phase 2 emotion integration (shared request, default disabled) ---\n'
         'try:\n'
-        '    from phase2.emotion_provider_adapter import (\n'
-        '        get_production_provider_factory as _emotion_provider_factory,\n'
-        '    )\n'
-        '    from phase2.emotion_server_integration import (\n'
-        '        server_chat_success as _emotion_server_chat_success,\n'
-        '        close_server_integration as _emotion_server_close,\n'
+        '    from phase2.emotion_shared_chat import (\n'
+        '        prepare_chat as _emotion_prepare_chat,\n'
+        '        inject_messages as _emotion_inject_messages,\n'
+        '        finish_chat as _emotion_finish_chat,\n'
+        '        abort_chat as _emotion_abort_chat,\n'
         '    )\n'
         'except Exception:\n'
-        '    def _emotion_provider_factory():\n'
+        '    def _emotion_prepare_chat(*args, **kwargs):\n'
         '        return None\n\n'
-        '    def _emotion_server_chat_success(*args, **kwargs):\n'
-        '        return kwargs.get("response")\n\n'
-        '    def _emotion_server_close(*args, **kwargs):\n'
+        '    def _emotion_inject_messages(messages, ctx):\n'
+        '        return messages\n\n'
+        '    def _emotion_finish_chat(root, db_path, ctx, raw, **kwargs):\n'
+        '        return raw\n\n'
+        '    def _emotion_abort_chat(*args, **kwargs):\n'
         '        return None\n\n'
         'sys.stdout.reconfigure(encoding="utf-8", errors="replace")\n',
         "imports",
     )
-    text = replace_once(
-        text,
-        '        think_flag = bool(body.get("think"))\n'
-        '        chat_src = str(body.get("source") or "web").strip().lower()\n',
-        '        think_flag = bool(body.get("think"))\n'
-        '        raw_chat_source = body.get("source")\n'
-        '        if not isinstance(raw_chat_source, str):\n'
-        '            raw_chat_source = ""\n'
-        '        else:\n'
-        '            raw_chat_source = raw_chat_source.strip()\n'
-        '        chat_src = str(body.get("source") or "web").strip().lower()\n',
-        "raw_source",
+    old = (
+        '    _msgs = brain.build(hist, now_block(query), query, extra, sysex)\n'
+        '    raw = brain_chat_tools(_msgs, tools=_toolset,\n'
+        '                           max_tokens=mt, think=think, temperature=g["temp"], top_p=g["top_p"],\n'
+        '                           frequency_penalty=g["freq"], presence_penalty=g["pres"], tag=tag)\n'
     )
-    text = replace_once(
-        text,
-        '            if direct_hit:\n'
-        '                if not is_test:\n'
-        '                    if answer:\n'
-        '                        save_msg("ai", answer)\n'
-        '                    for p in pics_direct:\n'
-        '                        save_msg("ai", "", image=p)\n'
-        '                self._json({"answer": answer, "conversation_id": "",\n'
-        '                            "image": img_path, "pics": pics_direct, "seen": ""})\n'
-        '                return\n',
-        '            if direct_hit:\n'
-        '                direct_ai_saved = False\n'
-        '                if not is_test:\n'
-        '                    if answer:\n'
-        '                        if save_msg("ai", answer):\n'
-        '                            direct_ai_saved = True\n'
-        '                    for p in pics_direct:\n'
-        '                        if save_msg("ai", "", image=p):\n'
-        '                            direct_ai_saved = True\n'
-        '                if not is_test:\n'
-        '                    try:\n'
-        '                        _emotion_server_chat_success(\n'
-        '                            ROOT, DB_PATH,\n'
-        '                            provider_factory_getter=_emotion_provider_factory,\n'
-        '                            raw_source=raw_chat_source,\n'
-        '                            is_call=is_call,\n'
-        '                            is_test=is_test,\n'
-        '                            test_on=str(state_get("test_on", "0")),\n'
-        '                            top_level=True,\n'
-        '                            user_message_saved=(cur_id is not None),\n'
-        '                            assistant_message_saved=direct_ai_saved,\n'
-        '                            message_id=cur_id,\n'
-        '                            current_message=query,\n'
-        '                            finite_context=[],\n'
-        '                            response=None,\n'
-        '                        )\n'
-        '                    except Exception:\n'
-        '                        pass\n'
-        '                self._json({"answer": answer, "conversation_id": "",\n'
-        '                            "image": img_path, "pics": pics_direct, "seen": ""})\n'
-        '                return\n',
-        "direct_hit",
-    )
-    text = replace_once(
-        text,
-        '            if not is_test:\n'
-        '                for line in [x.strip() for x in answer.split("\\n") if x.strip()]:\n'
-        '                    save_msg("ai", line, source=chat_src)\n'
-        '                for p in pics:\n'
-        '                    save_msg("ai", "", image=p, source=chat_src)\n\n'
-        '            if not is_test:\n'
-        '                maybe_extract()\n',
-        '            normal_ai_saved = False\n'
-        '            if not is_test:\n'
-        '                for line in [x.strip() for x in answer.split("\\n") if x.strip()]:\n'
-        '                    if save_msg("ai", line, source=chat_src):\n'
-        '                        normal_ai_saved = True\n'
-        '                for p in pics:\n'
-        '                    if save_msg("ai", "", image=p, source=chat_src):\n'
-        '                        normal_ai_saved = True\n\n'
-        '            if not is_test:\n'
-        '                try:\n'
-        '                    _emotion_server_chat_success(\n'
-        '                        ROOT, DB_PATH,\n'
-        '                        provider_factory_getter=_emotion_provider_factory,\n'
-        '                        raw_source=raw_chat_source,\n'
-        '                        is_call=is_call,\n'
-        '                        is_test=is_test,\n'
-        '                        test_on=str(state_get("test_on", "0")),\n'
-        '                        top_level=True,\n'
-        '                        user_message_saved=(cur_id is not None),\n'
-        '                        assistant_message_saved=normal_ai_saved,\n'
-        '                        message_id=cur_id,\n'
-        '                        current_message=query,\n'
-        '                        finite_context=[],\n'
-        '                        response=None,\n'
-        '                    )\n'
-        '                except Exception:\n'
-        '                    pass\n\n'
-        '            if not is_test:\n'
-        '                maybe_extract()\n',
-        "normal_success",
-    )
-    text = replace_once(
-        text,
-        '    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()\n',
+    new = (
+        '    _msgs = brain.build(hist, now_block(query), query, extra, sysex)\n'
+        '    _emotion_ctx = None\n'
         '    try:\n'
-        '        ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()\n'
-        '    finally:\n'
-        '        try:\n'
-        '            _emotion_server_close(ROOT, DB_PATH)\n'
-        '        except Exception:\n'
-        '            pass\n',
-        "serve_forever_shutdown",
+        '        _emotion_ctx = _emotion_prepare_chat(\n'
+        '            ROOT, DB_PATH, raw_q=raw_q, query=query,\n'
+        '            tag=tag, message_id=cur_id, is_test=no_count)\n'
+        '        if _emotion_ctx:\n'
+        '            _emotion_inject_messages(_msgs, _emotion_ctx)\n'
+        '        raw = brain_chat_tools(_msgs, tools=_toolset,\n'
+        '                               max_tokens=mt, think=think, temperature=g["temp"], top_p=g["top_p"],\n'
+        '                               frequency_penalty=g["freq"], presence_penalty=g["pres"], tag=tag)\n'
+        '    except Exception:\n'
+        '        _emotion_abort_chat(ROOT, DB_PATH, _emotion_ctx)\n'
+        '        raise\n'
+        '    if _emotion_ctx:\n'
+        '        raw = _emotion_finish_chat(ROOT, DB_PATH, _emotion_ctx, raw)\n'
     )
+    text = replace_once(text, old, new, "shared_request_hook")
     return text
 
 

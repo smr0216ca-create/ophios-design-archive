@@ -1,0 +1,173 @@
+Ophios（玄逸）Phase 2 历史备份入口分析报告（仅历史备份分析）
+日期：2027-01-02
+性质：仅本地历史备份的脱敏与只读静态分析；不是当前生产源码分析，不构成生产拓扑验证
+安全边界：未执行备份源码、未导入备份模块运行、未连接线上服务器/数据库/生产模型、未修改原始备份；本报告不含源码片段、不含任何凭据值
+
+一、分析对象与完整性指纹
+1) 文件 A（历史备份）
+   路径：ophios_backup_20270101/code/extracted/server.py
+   大小：452626 bytes
+   行数：9407
+   修改时间：2027-01-01 17:40:51
+   SHA-256：fcef6cf9b5bb74dd960a50087aa1e749b511eda9ccf8c056891007b35f24c92f
+2) 文件 B（历史备份）
+   路径：ophios_学习功能同步/server.py
+   大小：415616 bytes
+   行数：8772
+   修改时间：2026-12-31 02:25:56.219816
+   SHA-256：9807e6ca9abf3a4c31872e5927ea30de894db33610c587cff97d61acb5e5f913
+3) 证据边界：以上仅为两份本地历史备份的静态证据，均不得表述为当前生产版本。
+
+二、分析方法与证据分级
+- 方法：Python AST 静态解析（路由、函数定义、调用名、参数种类、行号）、文件哈希与
+  行数统计、对敏感关键词做数量统计（不输出命中文本或字面量）。未执行任何备份代码。
+- 证据分级：
+  [已确认-历史源码] 直接从这两份备份的 AST/文件结构确认的事实；
+  [推断] 根据调用关系作出的合理推断，尚非运行验证；
+  [无法确认] 备份不足以判断的事项；
+  [需当前生产] 必须拿到当前生产源码/只读环境信息才能验证的事项。
+
+三、聊天入口、消息落库、主回答与调用链（已确认-历史源码）
+两份备份均为单文件 HTTP 服务，使用 ThreadingHTTPServer 与 do_POST 路由分发；聊天路由
+均为 /api/chat。
+
+文件 A（9407 行）：
+- do_POST：7605–9387；/api/chat 路径守卫与校验：8954–8956。
+- 请求解析：8960 附近 json.loads；8970 附近提取 query 并 strip。
+- chat_src 归一化与白名单：8983–8986 附近，chat_src 先取值后 lower，检查不在
+  ('web','qq','sky') 时拒绝；输入原始 source 信息在该段被归一化，未保留独立的
+  raw_source 变量（需生产接入时另行保留原始值）。
+- is_call：约 8986；is_test：约 9066，由 body.test 与服务端 test_on 状态共同判定。
+- 用户消息落库：9083–9092 的 if not is_test 分支内，9084 调用
+  save_msg('me', query)，返回值赋给 cur_id；save_msg 函数 797–803 返回
+  cursor.lastrowid。
+- 主回答路径：call_dify 调用出现在 9155、9174、9236、9245 附近；正常 AI 回复在
+  9360、9362 调用 save_msg('ai', ...)。
+- 直接命中/提前成功路径：9116–9122 的 direct_hit 分支内，9119/9121 也调用
+  save_msg('ai', ...)，随后 9122 调用 _json 返回。
+- 收尾：9364–9365 的 if not is_test 分支调用 maybe_extract()；9370 调用 _json。
+- maybe_extract 函数 625–636：调用 memory.schedule_extract 与
+  memory.schedule_consolidate（外部模块 memory 不在本仓库，内部调度实现不明）。
+
+文件 B（8772 行）：
+- do_POST：7034–8752；/api/chat 路径守卫与校验：8355–8357。
+- chat_src 白名单：8384–8387 附近，同样为 ('web','qq','sky') 归一化后检查。
+- is_call：约 8387；is_test 约 8439 附近，同样结合 body.test 与服务端 test_on。
+- 用户消息落库：8456–8465 的 if not is_test 分支内，8457 调用
+  save_msg('me', query)，返回值赋给 cur_id；save_msg 函数 649–655 返回
+  cursor.lastrowid。
+- 主回答路径：call_dify 出现在 8528、8547、8609、8618 附近；正常 AI 回复在
+  8725、8727 调用 save_msg('ai', ...)。
+- 直接命中/提前成功路径：8489–8495 的 direct_hit 分支内，8492/8494 调用
+  save_msg('ai', ...)，8495 调用 _json 返回。
+- 收尾：8729–8730 的 if not is_test 分支调用 maybe_extract()；8735 调用 _json。
+- maybe_extract 函数 623–634：同样调用 memory.schedule_extract 与
+  memory.schedule_consolidate。
+
+两份备份均未发现 update_emotions、emotions、emotion_tombstones、emotion_seq、
+OPHIOS_EMOTION 等情绪系统调用或键名（关键词命中均为 0）。
+
+四、情绪更新可能接入位置判断（历史源码事实 + 推断）
+1) [已确认-历史源码] 正常成功路径已有：
+   保存用户消息(返回 cur_id) → 生成回答 → save_msg('ai', ...) → maybe_extract →
+   _json 响应。主回答成功且 AI 消息已落库之后、_json 返回之前存在明确空档，
+   可在该处通过 best-effort 非阻塞入队；但必须处理所有成功返回分支，不能只挂
+   最后一行。
+2) [已确认-历史源码] 存在提前成功分支 direct_hit：用户消息已保存、AI 消息在
+   9119/9121（A）或 8492/8494（B）保存后直接 9122/8495 _json 返回，不经过末尾
+   9365/8730 的 maybe_extract 路径。若要在所有正常聊天成功后入队，必须在这些
+   提前返回点之前统一入队，或抽取统一收尾函数，漏掉会丢失该路径的情绪任务。
+3) [推断] 接入应在不是 is_test 的成功分支内，且在 save_msg('ai', ...) 完成后；
+   若放在 maybe_extract 之后，需保证 maybe_extract 不阻塞主回答（历史代码仅显示
+   调用 memory.schedule_*，外部模块可能异步，具体未验证）。
+4) [已确认-历史源码] 当前 chat_src 在入口被 lower() 归一化，白名单允许 web/qq/sky；
+   历史代码未保留 raw_source。若未来要按“严格原始值白名单（仅 web/qq）”接入，
+   必须在归一化前保留原始 source，并显式排除 sky、call、test 等分支；不能直接
+   依赖 chat_src。
+5) [需当前生产] 生产入口是否已有额外包装、异常中间件、提前 return、图片/语音/
+   主动消息路径，需当前 server.py 才能确认所有投递点；历史备份只能作为定位线索。
+
+五、进程/线程启动方式与 worker 数量（历史源码事实）
+两份备份结构相同：
+- 启动入口末尾：threading.Thread(target=proactive_loop, daemon=...)，
+  threading.Thread(target=asr_warm, daemon=...)，threading.Thread(
+  target=ntfy_inbox_loop, daemon=...)；随后 ThreadingHTTPServer(...).serve_forever()
+  （A 行 9398–9407；B 行 8763–8772）。
+- 未发现 multiprocessing.Process、gunicorn/uvicorn/worker 启动配置；subprocess.run/
+  Popen 出现在若干业务辅助调用位置，不能据此认定存在独立 worker 进程池。
+- ThreadingHTTPServer 为每个 HTTP 请求使用线程处理；因此历史备份是“单 Python
+  进程 + 每请求线程 + 3 个常驻后台守护线程”的运行时形态；后台线程包括
+  proactive_loop（内含 backup_db、tick_* 等调用）、asr_warm、ntfy_inbox_loop。
+- [推断] 若直接以该文件作为唯一服务进程运行，情绪更新若在请求线程同步执行会
+  占用请求线程；若另起情绪 worker 线程则与请求线程同进程，EMOTION_LOCK 可覆盖
+  同进程线程；但没有跨进程锁。
+- [无法确认/需当前生产] 生产是否只启动一个 server.py 进程、是否由 systemd/
+  容器/反向代理多实例、是否有其他上传/定时脚本同时写 DB，历史备份无法证明。
+
+六、数据库路径、连接创建/复用与 SQLite 并发（历史源码事实）
+1) [已确认-历史源码] 顶部配置 A/B 均在 54 行：DB_PATH = os.path.join(ROOT,
+   'ophios.db')；ROOT 在 53 行由当前文件目录 dirname 得到；PORT 在 52 行从环境
+   变量读取。未发现其他硬编码 DB 路径常量。
+2) [已确认-历史源码] db() 函数均在 74–77 行：每次调用执行 sqlite3.connect(
+   DB_PATH, timeout=10)（timeout 为整数常量 10），并设置连接属性后返回；未发现
+   PRAGMA busy_timeout、journal_mode/WAL 设置。
+3) [已确认-历史源码] 全文件 db() 调用：A 共 58 处，B 共 57 处，全部位于 with
+   上下文中；save_msg 内部使用 with db()。每次 db() 创建新连接，不共享全局连接。
+   Python sqlite3 的 with connection 语义负责提交/回滚事务，不是显式 close；
+   历史源码没有显式 con.close()。在 CPython 引用计数下局部连接通常随作用域退出
+   释放，但资源释放依赖垃圾回收，严格来说不是显式关闭保证。
+4) [已确认-历史源码] Python 的 sqlite3.connect(timeout=10) 提供约 10 秒的锁等待
+   （默认 busy timeout 语义），与隔离实现显式 PRAGMA busy_timeout=10000 的等待
+   上限相同量级；源码未设置 WAL，默认日志模式通常为 rollback journal（若既有
+   数据库文件历史上设置过 journal_mode，静态源码无法证明当前文件实际模式）。
+5) [推断] 主聊天 save_msg/state_get/状态更新与情绪更新若都使用同一个 DB_PATH
+   指向的同一 ophios.db，且情绪更新也向该文件写入，则二者会在 sqlite 写锁上
+   竞争；主聊天写入、后台 proactive_loop 的 backup_db/定时任务、情绪 worker
+   可能同时持锁。10 秒等待会在锁竞争时占用请求线程或 worker 线程，超时后按
+   阶段2语义需返回错误/TX_FAILED（是否会导致生产链路堆积需实测）。
+6) [需当前生产] 生产 DB_PATH 的实际绝对路径、是否所有进程/容器/主机指向同一
+   文件、是否挂载网络文件系统、当前 journal_mode、实际并发写入量均需只读核对；
+   历史备份无法证明。
+
+七、两份备份结构对比与演进关系
+1) [已确认-历史源码] 路由与函数集合：
+   - 路由：A 75 个 /api 路由，B 71 个；A 独有 /api/bilibili、/api/draw、
+     /api/netease、/api/voice_send，B 无独有路由。
+   - 函数名集合：A 264 个，B 251 个；B 的函数名全部被 A 包含；A 额外包含
+     _avatar_grid_payload、_avatar_open_image、_avatar_vision_note、
+     _free_proactive_prompt、_impulse_prompt、_parse_free_proactive、
+     _parse_qzone_nudge、_qzone_nudge_prompt、_set_avatar_tool、_state_list、
+     impulses_load、impulses_save、leave_thought 等 13 个函数。
+   - 聊天主链路结构、路径、调用链、DB_PATH/db()/线程启动点均同源；A 的对应
+     行号整体后移（例如 /api/chat 8954 vs 8355、save_msg me 9084 vs 8457），
+     与新增代码块一致。
+2) [推断] A 更像 B 的后续演进超集（功能更多），但这不是生产版本证据；B 可能
+   是较早的历史同步副本，A 是较晚备份。日期只能作辅助，不能据此认定生产版本。
+3) [无法确认] 哪一份对应线上当前部署版本、生产是否有比 A 更晚的改动，均未知。
+
+八、关于敏感关键词与凭据的说明
+- 静态扫描发现源码中存在凭据/密钥类关键词与配置变量名；但本报告不输出、不复制
+  任何匹配行或值，也不据此认定存在真实硬编码凭据。变量名、环境变量读取、占位符
+  与真实凭据值必须区分；本轮未使用、验证或解密任何疑似凭据，也未上传原始源码。
+- 本报告只包含行号、函数名、路由名、结构统计和分析结论，不含源码片段与凭据值。
+
+九、结论汇总（按证据边界）
+[已确认-历史源码]
+- 两份历史备份是 ThreadingHTTPServer 单进程多请求线程形态，另启 3 个后台守护
+  线程；没有 multiprocessing 进程池启动代码。
+- 聊天入口为 /api/chat，用户消息 save_msg('me') 返回 lastrowid 并赋给 cur_id；
+  AI 消息 save_msg('ai') 之后存在正常收尾和 direct_hit 提前返回两类成功路径。
+- db() 每次新建 sqlite3 连接（timeout=10），全文件调用均在 with 上下文，未显式
+  close；未设置 busy_timeout/WAL。
+- 未发现任何情绪系统调用或三 key 接入。
+[推断]
+- 主聊天与情绪更新若共用同一 ophios.db，存在 SQLite 写锁竞争与 10 秒等待风险。
+- 两份备份高度同源，A 在结构上是 B 的超集演进，但不能确认哪份是生产版本。
+- 最佳入队点应位于所有成功路径的 AI 消息落库之后、_json 返回前，且保留严格
+  raw_source 处理，覆盖 direct_hit 等提前成功分支。
+[无法确认/需当前生产源码或只读环境]
+- 生产实际运行的是单进程还是多进程/多副本、实际 worker/线程数、生产 DB 绝对
+  路径与是否共用同一文件、是否多机/NFS/容器共享、主聊天实际写锁竞争和 10 秒
+  busy timeout 影响、当前生产源码与两份备份的差异。
+- 生产接入前必须在授权后核对当前生产入口源码、部署拓扑与数据库状态；本轮历史
+  备份分析不能作为生产验证依据。

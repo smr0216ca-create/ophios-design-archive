@@ -233,8 +233,17 @@ def inject_messages(messages, ctx):
         last = messages[-1]
         if isinstance(last, dict) and last.get("role") == "user" and isinstance(last.get("content"), str):
             last["content"] = last["content"] + "\n\n" + prompt
+            _how = "appended_to_last_user"
         else:
             messages.append({"role": "user", "content": prompt})
+            _how = "appended_new_user"
+        try:
+            with open("/tmp/ophios_emotion_raw_debug.json", "w", encoding="utf-8") as _f:
+                json.dump({"inject": _how, "msgs": len(messages), "last_role": last.get("role") if isinstance(last, dict) else None,
+                           "prompt_len": len(prompt), "last_len": len(messages[-1].get("content", ""))}, _f, ensure_ascii=False)
+            os.chmod("/tmp/ophios_emotion_raw_debug.json", 0o644)
+        except Exception:
+            pass
         return messages
     except Exception:
         return messages
@@ -292,6 +301,14 @@ def finish_chat(root, memory_db_path, ctx, raw, *, report=None):
         if not isinstance(ctx, dict):
             return raw
         cleaned, actions, status, block_text = split_response(raw)
+        try:
+            with open("/tmp/ophios_emotion_raw_debug.json", "w", encoding="utf-8") as _f:
+                json.dump({"status": status, "raw_len": len(raw) if isinstance(raw, str) else None,
+                           "raw_tail": (raw[-400:] if isinstance(raw, str) else ""),
+                           "block": block_text[:1200], "actions": actions}, _f, ensure_ascii=False, default=str)
+            os.chmod("/tmp/ophios_emotion_raw_debug.json", 0o644)
+        except Exception:
+            pass
         if status != "ok":
             _abort_reservation(ctx)
             _log(report, status)
